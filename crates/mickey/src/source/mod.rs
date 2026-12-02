@@ -61,7 +61,9 @@ const SILENT_LIMIT: Duration = Duration::from_secs(4);
 
 /// What wakes the main loop.
 enum Wake {
-    Input(InputEvent),
+    Input(InputEvent, Option<Instant>),
+    /// An edge worker or a peer has queued a crossing.
+    EdgeCrossing,
     /// The switcher window closed: the picked peer, `None` for this PC or
     /// Esc, or why the window could not run.
     Pick(Result<Option<usize>, String>),
@@ -88,7 +90,8 @@ enum Wake {
 
 impl From<InputEvent> for Wake {
     fn from(event: InputEvent) -> Wake {
-        Wake::Input(event)
+        let captured_at = matches!(event, InputEvent::Motion { .. }).then(Instant::now);
+        Wake::Input(event, captured_at)
     }
 }
 
@@ -356,6 +359,8 @@ pub fn run(
         });
     }
     let mut in_control = InControl::default();
+    let manage_cursor = std::env::var_os("MICKEY_MANAGE_CURSOR").is_some();
+    let managed_settings = config::is_managed();
     // Where the keyboard was before it came where it is: what the bring
     // the clipboard hotkey takes the clipboard from (#437).
     let mut came_from: Option<usize> = None;
@@ -384,6 +389,7 @@ pub fn run(
     // Dropping a `Grab` gives its device back, on every way out of here,
     // including `?` and panics.
     let mut grabbed = None;
+    let mut grabbed_at = Instant::now();
     let mut next_ping = start;
     let bench = std::env::var_os("MICKEY_BENCH").is_some();
     // Names never change; which peers are online is refreshed every turn.
@@ -410,7 +416,10 @@ pub fn run(
         .then(|| monitors::first_found(PING_EVERY, monitors::this_pc));
     // Where the cursor is, asked on a thread of its own: on Hyprland the
     // answer took 2.7 ms at p99, and this loop must not wait for it (#187).
-    let edge = edges::EdgeWatch::start(this_pc.clone(), crate::input::cursor_now);
+    let edge_wake = wake.clone();
+    let edge = edges::EdgeWatch::start(this_pc.clone(), crate::input::cursor_now, move || {
+        let _ = edge_wake.send(Wake::EdgeCrossing);
+    });
     // The monitors again once a second: moving one in the display settings
     // used to need a restart, or the edges stayed where it was (#365). Not
     // on GNOME and KDE, whose edges are the portal's barriers.
@@ -458,7 +467,7 @@ pub fn run(
                     save_key(&peers[index].name, link.peer_key());
                 }
             }
-            read_peer(index, &link, &pong_sender, start);
+            read_peer(index, &link, &pong_sender, wake.clone(), start);
             peers[index].address = link.peer_addr().ok();
             if let (Some(data_links), Some(address)) = (&data_links, peers[index].address) {
                 open_data_link(index, address, *link.peer_key(), &shared, data_links);
@@ -543,6 +552,7 @@ pub fn run(
             && !input.any_key_down()
         {
             grabbed = Some(input.grab()?);
+            grabbed_at = Instant::now();
             focus_machine.grabbed();
             println!(
                 "{}",
@@ -556,7 +566,33 @@ pub fn run(
             Focus::Remote(peer) => Some(peer),
             Focus::Local | Focus::WaitingForKeysUp(_) => None,
         };
-        if let Some(was) = in_control.focus_is(focus) {
+        let previous_focus = in_control.focus_is(focus);
+        let here = in_control.here();
+        let waiting_update = updates.as_ref().and_then(update::Updates::waiting);
+        let changed = published.as_ref().is_none_or(|last: &Status| {
+            last.focus != focus
+                || last.here != here
+                || last.update != waiting_update
+                // A PC the group added makes the list longer.
+                || last.peers.len() != peers.len()
+                || last
+                    .peers
+                    .iter()
+                    .zip(&peers)
+                    .any(|((_, up), peer)| *up != peer.link.is_some())
+        });
+        if changed {
+            let status = status_of(focus, here, waiting_update, &peers);
+            if let Some(control) = &control {
+                control.publish(status.clone());
+            }
+            if let Some(tray) = &tray {
+                tray.show(&status);
+            }
+            published = Some(status);
+        }
+
+        if let Some(was) = previous_focus {
             came_from = was;
             // Motion summed here before the focus moved is about the last
             // stay: kept, it pushed the cursor back through the edge it
@@ -584,30 +620,6 @@ pub fn run(
             && let Some(data_links) = &data_links
         {
             data_links.bring(came_from, focus);
-        }
-        let here = in_control.here();
-        let waiting_update = updates.as_ref().and_then(update::Updates::waiting);
-        let changed = published.as_ref().is_none_or(|last: &Status| {
-            last.focus != focus
-                || last.here != here
-                || last.update != waiting_update
-                // A PC the group added makes the list longer.
-                || last.peers.len() != peers.len()
-                || last
-                    .peers
-                    .iter()
-                    .zip(&peers)
-                    .any(|((_, up), peer)| *up != peer.link.is_some())
-        });
-        if changed {
-            let status = status_of(focus, here, waiting_update, &peers);
-            if let Some(control) = &control {
-                control.publish(status.clone());
-            }
-            if let Some(tray) = &tray {
-                tray.show(&status);
-            }
-            published = Some(status);
         }
 
         if let Some(found) = monitor_changes
@@ -731,6 +743,21 @@ pub fn run(
                 }
             }
         };
+        #[cfg(not(any(windows, target_os = "macos")))]
+        // Place the cursor while the devices are still grabbed, so the
+        // first local motion starts at the landing point.
+        if let Some((x, y)) = home_at {
+            match crate::input::emit::place(x, y) {
+                Ok(()) => crate::handoff::show("arrive", (x, y)),
+                Err(err) => eprintln!(
+                    "{}",
+                    mickey_config::i18n::tf(
+                        "messages.cannot_place_cursor",
+                        &[("err", &err.to_string())]
+                    )
+                ),
+            }
+        }
         // A hop goes home first, as a pick in the switcher does, so the
         // focus machine moves from one peer to the other the usual way.
         if home_at.is_some() || hop.is_some() || refused {
@@ -763,7 +790,7 @@ pub fn run(
         let mut asked_to_arrange = None;
         match wakes.recv_timeout(wait) {
             // While recording a hotkey, keys are named, never acted on.
-            Ok(Wake::Input(InputEvent::Key { code, pressed })) if recording.is_some() => {
+            Ok(Wake::Input(InputEvent::Key { code, pressed }, _)) if recording.is_some() => {
                 let answer = recording.as_mut().and_then(|(record, _, _)| {
                     match record.key(code, pressed, Instant::now()) {
                         Heard::Waiting => None,
@@ -781,7 +808,13 @@ pub fn run(
             Ok(Wake::Control(Request {
                 order: Order::Connect { address, name },
                 reply,
-            })) => connecting = Some((address, name, reply)),
+            })) => {
+                if managed_settings {
+                    let _ = reply.send("error: Mickey peers are managed externally".into());
+                } else {
+                    connecting = Some((address, name, reply));
+                }
+            }
             Ok(Wake::Control(request)) if request.order == Order::Record => {
                 recording = Some((
                     Recording::new(double_tap_window),
@@ -789,8 +822,23 @@ pub fn run(
                     Instant::now(),
                 ));
             }
-            Ok(Wake::Input(event)) => {
+            // Capture remains active while the desktop still owns the devices.
+            // Do not replay the motion queued during the grab on the peer.
+            Ok(Wake::Input(_, Some(captured_at)))
+                if matches!(focus_machine.focus(), Focus::Remote(_))
+                    && captured_at < grabbed_at => {}
+            Ok(Wake::Input(event, _)) => {
                 focus_machine.handle(event, &online, &mut act);
+                // After a peer leaves, the first real local pointer event
+                // returns visibility. Remote injection uses Mickey's own
+                // virtual devices, which the capture readers already exclude.
+                if manage_cursor
+                    && !in_control.here()
+                    && focus_machine.focus() == Focus::Local
+                    && matches!(event, InputEvent::Motion { .. } | InputEvent::Button { .. })
+                {
+                    in_control.here = true;
+                }
                 if let InputEvent::Motion { dx, dy } = event
                     && focus_machine.focus() == Focus::Local
                 {
@@ -932,7 +980,7 @@ pub fn run(
                 let answer = obey(request.order, &names, &online, &mut focus_machine, &mut act);
                 let _ = request.reply.send(answer);
             }
-            Err(RecvTimeoutError::Timeout) => {}
+            Ok(Wake::EdgeCrossing) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
         // At once, not after a restart: every PC no longer trusted (the one
@@ -970,7 +1018,8 @@ pub fn run(
                 peer.version = Some(version.clone());
             }
         }
-        if let Some((from, position)) = placed
+        if !managed_settings
+            && let Some((from, position)) = placed
             && let Some(index) = peers
                 .iter()
                 .position(|peer| peer.address.is_some_and(|address| address.ip() == from))
@@ -1060,7 +1109,7 @@ pub fn run(
             };
             let _ = reply.send(answer);
         }
-        if let Some((lines, from)) = heard_hotkeys {
+        if !managed_settings && let Some((lines, from)) = heard_hotkeys {
             let who = peers
                 .iter()
                 .find(|peer| peer.address.is_some_and(|address| address.ip() == from))
@@ -1098,7 +1147,8 @@ pub fn run(
                 ),
             }
         }
-        if let Some((member, by)) = accepted
+        if !managed_settings
+            && let Some((member, by)) = accepted
             && let Some(index) = join(member, &by, &shared, &mut peers, &mut positions)
         {
             names.push(peers[index].name.clone());
@@ -1110,7 +1160,7 @@ pub fn run(
                 &back_sender,
             );
         }
-        if let Some((members, by)) = heard_map {
+        if !managed_settings && let Some((members, by)) = heard_map {
             let joined = take_map(
                 &members,
                 by,
@@ -1163,21 +1213,6 @@ pub fn run(
             println!("{}", mickey_config::i18n::t("messages.quitting"));
             return Ok(());
         }
-        // On Windows and macOS the hook/grab guard places it as it lets the
-        // mouse go (`Grabbed::landing`): placed from here, motion swallowed
-        // before could land after it and pull the cursor back (#554).
-        #[cfg(not(any(windows, target_os = "macos")))]
-        if let Some((x, y)) = home_at
-            && let Err(err) = crate::input::emit::place(x, y)
-        {
-            eprintln!(
-                "{}",
-                mickey_config::i18n::tf(
-                    "messages.cannot_place_cursor",
-                    &[("err", &err.to_string())]
-                )
-            );
-        }
         if let Some(delta) = pushed
             && edges_matter(&positions, &peers)
         {
@@ -1198,16 +1233,17 @@ pub fn run(
         // for the peers, sent the cursor onto the wrong peer (moving fast
         // from one laptop to the other landed on the first one's edge).
         // So a hop wins, and a late answer is dropped.
-        let crossed = hop.or_else(|| {
-            off.filter(|_| focus_machine.focus() == Focus::Local)
-                .and_then(|off| edge_crossed(&positions, &peers, off, &input))
-        });
+        let departure = off.filter(|_| hop.is_none() && focus_machine.focus() == Focus::Local);
+        let crossed =
+            hop.or_else(|| departure.and_then(|off| edge_crossed(&positions, &peers, off, &input)));
         if let Some((index, (x, y))) = crossed {
             focus_machine.go_to(Some(index), &online);
-            if let Some(link) = &mut peers[index].link
-                && link.send(&Message::Enter { x, y }).is_err()
-            {
-                lost.push(index);
+            if let Some(link) = &mut peers[index].link {
+                if link.send(&Message::Enter { x, y }).is_err() {
+                    lost.push(index);
+                } else if let Some(point) = departure {
+                    crate::handoff::show("depart", point);
+                }
             }
         }
         if let Some(reply) = asked_for_peers {

@@ -45,6 +45,8 @@ pub struct Form {
     pub clean_below_percent: u64,
     /// The switcher as a column.
     pub vertical: bool,
+    pub handoff_animation: bool,
+    pub handoff_animation_style: String,
     /// Keep a clipboard history here: always, never (another manager keeps
     /// it), or `None`, only when no other manager runs.
     pub history: Option<bool>,
@@ -114,6 +116,8 @@ impl Form {
             clean_over_gb: config.interface.clean_over_gb,
             clean_below_percent: config.interface.clean_below_percent,
             vertical: config.interface.switcher_vertical,
+            handoff_animation: config.interface.handoff_animation,
+            handoff_animation_style: config.interface.handoff_animation_style.clone(),
             history: config.clipboard.history,
             share: config.clipboard.share,
             warn_received: config.clipboard.warn_received,
@@ -207,6 +211,15 @@ impl Form {
             "switcher_position = {}\n",
             config::toml_string(&self.position)
         );
+        if self.handoff_animation {
+            out += "handoff_animation = true\n";
+        }
+        if self.handoff_animation_style != "streak" {
+            out += &format!(
+                "handoff_animation_style = {}\n",
+                config::toml_string(&self.handoff_animation_style)
+            );
+        }
         if self.vertical {
             out += "switcher_vertical = true\n";
         }
@@ -331,7 +344,11 @@ mod tests {
             "[[peer]]\nname = \"Windows \\\"main\\\"\"\naddress = \"192.0.2.10:4242\"\nhotkey = \"AltGr+RightShift+1\"\nposition = [-1920, 0]\nkey = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\n\n[hotkeys]\nhome = \"AltGr+RightShift+H\"\n\n[interface]\nswitcher_position = \"top-left\"\nbring_over_gb = 5\nclean_over_gb = 40\nclean_below_percent = 20\n\n[clipboard]\nhistory = false\nshare = \"off\"\nkeep_secrets = false\n\n[updates]\ncheck = false\n\n[audio]\nlistener = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\nmode = \"both\"\n\n[this_pc]\ncontrolled = false\nshare_hotkeys = false\nname = \"Desk\"\n\n[touchpad]\nspeed = 30\nscroll_speed = 10\nforward = false\ntap = \"on\"\nnatural_scroll = \"off\"\n",
         )
         .unwrap();
-        let form = Form::from_config(&original);
+        let mut form = Form::from_config(&original);
+        assert!(!form.handoff_animation);
+        assert_eq!(form.handoff_animation_style, "streak");
+        form.handoff_animation = true;
+        form.handoff_animation_style = "edge-pulse".into();
         let reread = config::parse(&form.to_toml()).unwrap();
         assert_eq!(Form::from_config(&reread), form);
         assert!(

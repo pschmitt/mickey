@@ -334,6 +334,7 @@ fn run_from_config() -> Result<(), String> {
         let _ = speakers::clean_up();
     })
     .map_err(|err| format!("cannot wait for stop signals: {err}"))?;
+    crate::handoff::start();
     // Outside Hyprland, the RemoteDesktop portal's session (PRD 0004),
     // opened now: its one question comes at login, not mid-switch.
     #[cfg(target_os = "linux")]

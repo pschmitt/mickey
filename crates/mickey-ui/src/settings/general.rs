@@ -162,6 +162,42 @@ impl Settings {
         ui.weak(i18n::t("general.clean_hint"));
         ui.add_space(8.0);
         ui.checkbox(&mut form.vertical, i18n::t("general.column"));
+        #[cfg(target_os = "linux")]
+        {
+            ui.checkbox(
+                &mut form.handoff_animation,
+                i18n::t("general.handoff_animation"),
+            );
+            if form.handoff_animation {
+                let styles = [
+                    ("streak", "Streak"),
+                    ("fold", "Paper Fold"),
+                    ("wave", "Edge Ripple"),
+                    ("prism", "Prism Split"),
+                    ("edge-pulse", "Edge Pulse"),
+                    ("comet", "Courier"),
+                    ("wormhole", "Wormhole"),
+                    ("echo", "Afterimage"),
+                    ("scan", "Scanline"),
+                ];
+                let selected = styles
+                    .iter()
+                    .find(|(id, _)| *id == form.handoff_animation_style)
+                    .map_or("Streak", |(_, label)| *label);
+                egui::ComboBox::from_label(i18n::t("general.handoff_animation_style"))
+                    .selected_text(selected)
+                    .show_ui(ui, |ui| {
+                        for (id, label) in styles {
+                            if ui
+                                .selectable_label(form.handoff_animation_style == id, label)
+                                .clicked()
+                            {
+                                form.handoff_animation_style = id.into();
+                            }
+                        }
+                    });
+            }
+        }
         ui.add_space(8.0);
         switcher_order(ui, form);
         ui.add_space(12.0);

@@ -77,6 +77,10 @@ const FOLLOW_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 /// way must stop being trusted without a restart. A file that cannot be
 /// read leaves the list as it was.
 pub fn follow(shared: &Shared, dir: &Path) {
+    if std::env::var_os("MICKEY_TRUSTED_PEERS_FILE").is_some() {
+        // systemd credentials are a snapshot, replaced on service restart.
+        return;
+    }
     let (shared, dir) = (shared.clone(), dir.to_path_buf());
     let modified = |dir: &Path| {
         fs::metadata(dir.join(FILE_NAME))
@@ -104,6 +108,7 @@ pub fn follow(shared: &Shared, dir: &Path) {
 
 pub struct TrustedPeers {
     path: PathBuf,
+    managed: bool,
     peers: Vec<([u8; 32], String)>,
 }
 
@@ -111,10 +116,12 @@ impl TrustedPeers {
     /// Reads the list; a missing file means nobody is trusted yet. A damaged
     /// line is an error rather than skipped, so a typo never goes unnoticed.
     pub fn load(dir: &Path) -> Result<TrustedPeers, String> {
-        let path = dir.join(FILE_NAME);
+        let supplied = std::env::var_os("MICKEY_TRUSTED_PEERS_FILE");
+        let managed = supplied.is_some();
+        let path = supplied.map_or_else(|| dir.join(FILE_NAME), PathBuf::from);
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) if !managed && err.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(err) => return Err(format!("cannot read {}: {err}", path.display())),
         };
         let mut peers = Vec::new();
@@ -128,7 +135,11 @@ impl TrustedPeers {
                 .ok_or_else(|| format!("{} line {} is damaged", path.display(), number + 1))?;
             peers.push((key, note.to_string()));
         }
-        Ok(TrustedPeers { path, peers })
+        Ok(TrustedPeers {
+            path,
+            managed,
+            peers,
+        })
     }
 
     /// Whether no PC is trusted yet.
@@ -160,6 +171,7 @@ impl TrustedPeers {
     /// Adds `key` and saves the list. `note` is informational, e.g. the
     /// address the peer was paired from.
     pub fn add(&mut self, key: [u8; 32], note: &str) -> Result<(), String> {
+        self.require_writable()?;
         if !self.is_trusted(&key) {
             self.peers.push((key, note.to_string()));
         }
@@ -170,6 +182,7 @@ impl TrustedPeers {
     /// and every PC it introduced through the group (noted `via <its
     /// fingerprint>`, #184). Returns whether one was found.
     pub fn forget(&mut self, wanted: &str) -> Result<bool, String> {
+        self.require_writable()?;
         let normalize = |text: &str| text.replace('-', "").to_ascii_uppercase();
         // A public key (64 hex digits, as config.toml and the settings keep
         // it) stands for its fingerprint.
@@ -189,6 +202,14 @@ impl TrustedPeers {
             self.save()?;
         }
         Ok(found)
+    }
+
+    fn require_writable(&self) -> Result<(), String> {
+        if self.managed {
+            Err("Mickey trust is managed externally and read-only".into())
+        } else {
+            Ok(())
+        }
     }
 
     fn save(&self) -> Result<(), String> {
@@ -285,7 +306,12 @@ pub fn open_pairing() {
 /// nobody yet (a fresh install pairs with no extra step), or while the
 /// owner has opened pairing. Anything else is refused without a window.
 pub fn pairing_open(trusted: &std::sync::Mutex<TrustedPeers>) -> bool {
-    let fresh = trusted.lock_anyway().is_empty();
+    let trusted = trusted.lock_anyway();
+    if trusted.managed {
+        return false;
+    }
+    let fresh = trusted.is_empty();
+    drop(trusted);
     let until = *OPEN_UNTIL.lock_anyway();
     fresh || until.is_some_and(|until| std::time::Instant::now() < until)
 }
@@ -469,6 +495,7 @@ mod tests {
         let address = "192.0.2.10".parse().unwrap();
         let mut trusted = TrustedPeers {
             path: PathBuf::new(),
+            managed: false,
             peers: vec![(replacement, "192.0.2.10:59511".into())],
         };
         assert!(trusted.can_replace_key(&old, &replacement, address));

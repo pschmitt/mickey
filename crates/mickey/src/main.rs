@@ -12,6 +12,7 @@ mod focus;
 mod fs;
 #[cfg(test)]
 mod fuzz;
+mod handoff;
 mod hex;
 mod input;
 mod monitors;

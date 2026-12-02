@@ -12,6 +12,12 @@ pub struct Interface {
     /// The switcher's cards in a column instead of a row.
     #[serde(default)]
     pub switcher_vertical: bool,
+    /// Show local visual feedback when crossing a screen edge.
+    #[serde(default)]
+    pub handoff_animation: bool,
+    /// Animation to play on both sides of a local edge crossing.
+    #[serde(default = "default_handoff_style")]
+    pub handoff_animation_style: String,
     /// PC names in the order the switcher shows them; PCs left out follow,
     /// as the layout places them. Empty: all as the layout places them.
     #[serde(default)]
@@ -37,11 +43,17 @@ pub struct Interface {
     pub language: String,
 }
 
+fn default_handoff_style() -> String {
+    "streak".into()
+}
+
 impl Default for Interface {
     fn default() -> Interface {
         Interface {
             switcher_position: default_switcher_position(),
             switcher_vertical: false,
+            handoff_animation: false,
+            handoff_animation_style: default_handoff_style(),
             switcher_order: Vec::new(),
             bring_position: default_bring_position(),
             bring_over_gb: default_bring_over_gb(),

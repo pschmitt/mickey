@@ -358,17 +358,11 @@ impl Config {
     /// Reads `config.toml`; `None` when the file does not exist.
     pub fn load() -> Result<Option<Config>, String> {
         let path = path()?;
-        let managed = is_managed();
         match std::fs::read_to_string(&path) {
-            Ok(text) => parse(&text).map(Some).map_err(|err| {
-                if managed {
-                    // TOML errors can contain part of the input document.
-                    format!("invalid managed Mickey configuration at {}", path.display())
-                } else {
-                    format!("{}: {err}", path.display())
-                }
-            }),
-            Err(err) if !managed && err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Ok(text) => parse(&text)
+                .map(Some)
+                .map_err(|err| format!("{}: {err}", path.display())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(format!("cannot read {}: {err}", path.display())),
         }
     }
@@ -387,17 +381,9 @@ fn port_fits(what: &str, port: u16) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether settings are supplied as an authoritative runtime file.
-pub fn is_managed() -> bool {
-    std::env::var_os("MICKEY_CONFIG_FILE").is_some()
-}
-
 /// `$XDG_CONFIG_HOME/mickey/config.toml` (or `~/.config/...`) on Linux,
 /// `%APPDATA%\mickey\config.toml` on Windows.
 pub fn path() -> Result<PathBuf, String> {
-    if let Some(file) = std::env::var_os("MICKEY_CONFIG_FILE") {
-        return Ok(file.into());
-    }
     #[cfg(windows)]
     let base = std::env::var_os("APPDATA").map(PathBuf::from);
     #[cfg(not(windows))]
@@ -426,9 +412,6 @@ pub fn read_text(path: &std::path::Path) -> Result<String, String> {
 /// PC connected must not fail on that. Written beside it, then put in its
 /// place: stopped halfway, the old file stays whole, never cut short.
 pub fn write(path: &std::path::Path, text: &str) -> Result<(), String> {
-    if is_managed() {
-        return Err("Mickey configuration is managed externally and read-only".into());
-    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
     }

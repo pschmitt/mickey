@@ -1,7 +1,7 @@
 //! One paired PC as the source sees it: its address, its link, what it
 //! said last, and the threads that connect to it, pair with it and read it.
 
-use super::{RETRY_EVERY, Wake};
+use super::RETRY_EVERY;
 use crate::clipboard::sync::DataLinks;
 use crate::monitors::Monitor;
 use crate::net::identity::Identity;
@@ -434,13 +434,7 @@ pub(super) enum News {
 
 /// Reads what a peer sends, on its own thread, and passes it on as
 /// `News`: pongs as round-trip times, its monitors, and the rest.
-pub(super) fn read_peer(
-    index: usize,
-    link: &Link,
-    news: &Sender<(usize, News)>,
-    wake: Sender<Wake>,
-    start: Instant,
-) {
+pub(super) fn read_peer(index: usize, link: &Link, news: &Sender<(usize, News)>, start: Instant) {
     let (Ok(mut reader), news) = (link.try_clone(), news.clone()) else {
         return;
     };
@@ -456,11 +450,7 @@ pub(super) fn read_peer(
                 Message::Picked { card } => News::Picked(card),
                 _ => continue,
             };
-            let crossed = matches!(item, News::Leave(..));
             if news.send((index, item)).is_err() {
-                return;
-            }
-            if crossed && wake.send(Wake::EdgeCrossing).is_err() {
                 return;
             }
         }

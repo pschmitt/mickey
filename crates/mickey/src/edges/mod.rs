@@ -34,11 +34,7 @@ pub struct EdgeWatch {
 }
 
 impl EdgeWatch {
-    pub fn start(
-        mut monitors: Vec<Monitor>,
-        cursor: fn() -> Option<(i32, i32)>,
-        wake_on_crossing: impl Fn() + Send + 'static,
-    ) -> EdgeWatch {
+    pub fn start(mut monitors: Vec<Monitor>, cursor: fn() -> Option<(i32, i32)>) -> EdgeWatch {
         let (pushed, motion) = std::sync::mpsc::channel::<(i32, i32)>();
         let (answer, answers) = std::sync::mpsc::channel();
         let (moved, new_monitors) = std::sync::mpsc::channel();
@@ -54,9 +50,6 @@ impl EdgeWatch {
                 let off = cursor().and_then(|at| beyond(&monitors, at, delta));
                 if answer.send(off).is_err() {
                     break;
-                }
-                if off.is_some() {
-                    wake_on_crossing();
                 }
             }
         });
@@ -253,7 +246,7 @@ mod tests {
             height: 1080,
         }];
         let cursor = || crate::desktop::hyprland::cursor().ok();
-        let watch = EdgeWatch::start(screen.to_vec(), cursor, || {});
+        let watch = EdgeWatch::start(screen.to_vec(), cursor);
         let mut throttle = Throttle::new();
         let mut waits = Vec::new();
         for _ in 0..8000 {
@@ -383,10 +376,7 @@ mod tests {
         fn on_the_right_edge() -> Option<(i32, i32)> {
             Some((1535, 400))
         }
-        let (wake, wakes) = std::sync::mpsc::channel();
-        let watch = EdgeWatch::start(LAPTOP.to_vec(), on_the_right_edge, move || {
-            let _ = wake.send(());
-        });
+        let watch = EdgeWatch::start(LAPTOP.to_vec(), on_the_right_edge);
         let answer = || {
             let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
             loop {
@@ -398,14 +388,7 @@ mod tests {
             }
         };
         watch.push((5, 0));
-        wakes
-            .recv_timeout(std::time::Duration::from_secs(1))
-            .expect("a crossing wakes the source without another motion report");
-        assert_eq!(
-            watch.answer(),
-            Some(Some((1536, 400))),
-            "the answer is ready when woken"
-        );
+        assert_eq!(answer(), Some((1536, 400)), "the pixel just off the laptop");
         // A second monitor plugged in to the right: the same push stays here.
         watch.set_monitors(vec![LAPTOP[0], m(1536, 0, 1920, 1080)]);
         watch.push((5, 0));

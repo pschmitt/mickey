@@ -148,6 +148,24 @@ Download the latest release from the repository's
   `apt` or `dnf`; Mickey does not update itself then. Use the package or
   `install.sh`, not both.
 
+### macOS (preview)
+
+New in 0.7.0 and still a preview: tested by its contributor, not yet on
+many Macs. Apple Silicon (M1 or newer) and macOS 14.2 or newer only. It is
+not signed by Apple yet, so macOS does not know who made it.
+
+1. Download `mickey-macos-aarch64.tar.gz` and unpack it.
+2. In Terminal, in the unpacked folder, clear the "downloaded from the
+   internet" mark, then install:
+   `xattr -dr com.apple.quarantine . && ./install.sh`
+   Mickey goes to `~/Applications/Mickey.app` and starts at login.
+3. In *System Settings → Privacy & Security*, turn Mickey on under
+   **Accessibility** and **Input Monitoring**, and under **Screen & System
+   Audio Recording** to share its sound.
+
+Each update may ask for those switches again, until Mickey is signed by
+Apple. `./uninstall.sh` removes it. Found a problem? Tell us in an issue.
+
 Each release also has `SHA256SUMS`: `sha256sum -c SHA256SUMS --ignore-missing`
 in the download folder checks what you got.
 
@@ -179,6 +197,7 @@ in the download folder checks what you got.
 | Xubuntu 24.04 | XFCE (X11) | |
 | openSUSE Tumbleweed | KDE Plasma (Wayland) | install, start, firewall and discovery checked |
 | Ubuntu 24.04 | Sway 1.9 (Wayland), headless | screen edges both ways, against GNOME in the same VM |
+| macOS (Apple Silicon) | | preview: checked by its contributor on a MacBook Air M2, against Linux |
 
 On the other Linux distros: the installer, starting at login, the windows,
 the tray, pairing, keys both ways and the clipboard both ways, in test
@@ -533,7 +552,7 @@ tests; [CONTRIBUTING.md](CONTRIBUTING.md) has the rest.
 |---|---|
 | **Any desktop** | Native GNOME and KDE support through desktop portals: screen edges everywhere, no `input` group (#178) |
 | **Packages** | winget, AUR and Scoop (`.deb` and `.rpm` are out already) (#176) |
-| **macOS** | A first look at whether Mickey can run there (#177) |
+| **macOS** | Out of preview: signed by Apple, tested on more Macs, Intel too (#423) |
 | Someday | Sharing headphones and other USB devices, remote control over the internet |
 
 ## Architecture at a glance

@@ -156,12 +156,57 @@ fn connect_and_pair(
 ) -> Result<Link, String> {
     let peer_key = *link.peer_key();
     if trusted.lock_anyway().is_trusted(&peer_key) {
-        transport::hello(&mut link).map_err(|err| refusal(&err, false, name))?;
+        transport::send_hello(&mut link).map_err(|err| refusal(&err, false, name))?;
+        if link
+            .sends_within(transport::PAIRING_SILENCE)
+            .unwrap_or(true)
+        {
+            transport::hello_back(&mut link).map_err(|err| refusal(&err, false, name))?;
+            return Ok(link);
+        }
+        // No answer at once: the other PC forgot this one and asks its
+        // owner. The code shows here too, and both answer (#600). Its no
+        // (or its leaving) closes this window; its yes waits for the
+        // person here.
+        println!(
+            "mickey: {name} is asking its owner to pair with this PC; its code shows here too"
+        );
+        let first = first_message(&link)?;
+        let early = std::cell::RefCell::new(None);
+        let said_no = || {
+            if early.borrow().is_none()
+                && let Ok(got) = first.try_recv()
+            {
+                *early.borrow_mut() = Some(got);
+            }
+            matches!(
+                &*early.borrow(),
+                Some(Err(_) | Ok(Message::NotPaired { .. }))
+            )
+        };
+        let echo = transport::show_code_too(&link, to, name, &said_no);
+        let got = match (echo, early.into_inner()) {
+            (transport::Echo::Paired, Some(got)) => got,
+            (transport::Echo::Paired, None) => first
+                .recv_timeout(transport::PAIR_WAIT)
+                .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into())),
+            (transport::Echo::Refused(_), _) => {
+                let _ = link.shutdown();
+                return Err("not paired; refused here".into());
+            }
+            // Gone: the other PC's no, or nobody answered in time.
+            (transport::Echo::Gone, got) => {
+                got.unwrap_or_else(|| Err(std::io::ErrorKind::TimedOut.into()))
+            }
+        };
+        finish_pairing(&link, got, name, true)?;
         return Ok(link);
     }
     // While this PC shows the code, the other PC may already say no (its
     // pairing closed, say): its first message is read meanwhile, and closes
     // the window, so a code never shows on one screen only (#420).
+    // Until it answers: its own connections here show no second code.
+    let _pairing = trust::PairingWithKey::start(peer_key);
     let first = first_message(&link)?;
     let early = std::cell::RefCell::new(None);
     let stopped = || {
@@ -206,16 +251,27 @@ fn connect_and_pair(
                 })
         }
     };
-    let answered = answered(got, name, consented);
-    if let Err((why, word)) = &answered {
-        stop(&link);
-        tell_not_paired(name, why, word);
-    }
-    answered.map_err(|(why, _)| why)?;
+    finish_pairing(&link, got, name, consented)?;
     // Only now: had the other PC refused, this one would have trusted a PC
     // that never paired with it (#420).
     trust::remember(trusted, &peer_key, to, name)?;
     Ok(link)
+}
+
+/// Reads what `name` answered to pairing (`answered`). On a no, closes
+/// the link and tells the person here why.
+fn finish_pairing(
+    link: &Link,
+    got: std::io::Result<Message>,
+    name: &str,
+    consented: bool,
+) -> Result<(), String> {
+    let answered = answered(got, name, consented);
+    if let Err((why, word)) = &answered {
+        let _ = link.shutdown();
+        tell_not_paired(name, why, word);
+    }
+    answered.map_err(|(why, _)| why)
 }
 
 /// What the first message from `name`, which this PC asked to pair with,

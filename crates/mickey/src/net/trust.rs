@@ -319,6 +319,36 @@ pub fn pairing_open(trusted: &std::sync::Mutex<TrustedPeers>) -> bool {
 /// How long a PC whose request was refused must wait to ask again.
 const REFUSED_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// The keys this PC is pairing with as the one that asked, from the code
+/// shown until the other PC answers. A connection that PC opens meanwhile
+/// (it still trusts this one and reconnects on its own) must not show a
+/// second code here (#600).
+static PAIRING_WITH: std::sync::Mutex<Vec<[u8; 32]>> = std::sync::Mutex::new(Vec::new());
+
+/// Marks `key` as being paired with from here until dropped.
+pub struct PairingWithKey([u8; 32]);
+
+impl PairingWithKey {
+    pub fn start(key: [u8; 32]) -> PairingWithKey {
+        PAIRING_WITH.lock_anyway().push(key);
+        PairingWithKey(key)
+    }
+}
+
+impl Drop for PairingWithKey {
+    fn drop(&mut self) {
+        let mut keys = PAIRING_WITH.lock_anyway();
+        if let Some(at) = keys.iter().position(|key| *key == self.0) {
+            keys.remove(at);
+        }
+    }
+}
+
+/// Whether this PC is pairing with `key` right now (`PairingWithKey`).
+pub fn pairing_with(key: &[u8; 32]) -> bool {
+    PAIRING_WITH.lock_anyway().contains(key)
+}
+
 /// Whether a pairing question is on screen now: one at a time.
 static ASKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -460,6 +490,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_key_is_marked_as_paired_with_until_its_pairing_ends() {
+        let key = [42; 32];
+        assert!(!pairing_with(&key));
+        let pairing = PairingWithKey::start(key);
+        assert!(pairing_with(&key));
+        assert!(!pairing_with(&[43; 32]));
+        drop(pairing);
+        assert!(!pairing_with(&key));
+    }
 
     #[test]
     fn a_pc_forgotten_in_the_file_is_forgotten_in_memory() {

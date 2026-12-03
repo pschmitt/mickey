@@ -192,6 +192,12 @@ pub(super) fn serve_source(
         let not_paired = |mut link: crate::net::secure::Link, why| {
             let _ = link.send(&protocol::Message::NotPaired { why });
         };
+        if trust::pairing_with(&peer_key) {
+            // This PC asked it to pair a moment ago and waits for its
+            // answer: this connection comes back once that is done.
+            println!("mickey: {peer} connected while this PC pairs with it; it waits");
+            return not_paired(link, protocol::NotPairedWhy::Busy);
+        }
         if !trust::pairing_open(trusted) {
             println!(
                 "mickey: {peer} asked to pair while pairing is closed; refused (open it in the settings' PCs tab, or `mickey pairing`)"
@@ -229,6 +235,29 @@ pub(super) fn serve_source(
             Err(err) => {
                 eprintln!("mickey: {err}");
                 return not_paired(link, protocol::NotPairedWhy::Declined);
+            }
+        }
+    } else if !link
+        .sends_within(transport::PAIRING_SILENCE)
+        .unwrap_or(true)
+    {
+        // A paired PC that says nothing is showing its owner a code: it
+        // forgot this PC and pairs again (#600).
+        let who = found
+            .and_then(|table| table.name_of(&peer_key))
+            .unwrap_or_else(|| peer.ip().to_string());
+        println!("mickey: {who} is pairing with this PC again; its code shows here too");
+        // Nothing else reads the link meanwhile: a close is seen by a
+        // look. Its owner pairing sends a Hello, read once this one has.
+        match transport::show_code_too(&link, peer, &who, &|| link.peer_gone()) {
+            transport::Echo::Paired => {}
+            transport::Echo::Refused(why) => {
+                println!("mickey: refused {peer}");
+                let _ = link.send(&protocol::Message::NotPaired { why });
+                return;
+            }
+            transport::Echo::Gone => {
+                return println!("mickey: {peer} stopped asking to pair; not paired");
             }
         }
     }

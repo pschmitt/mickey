@@ -40,12 +40,62 @@ pub fn connect(addr: SocketAddr, identity: &Identity) -> io::Result<Link> {
 /// trusts us. Until then nothing else is sent.
 pub fn hello(link: &mut Link) -> io::Result<()> {
     send_hello(link)?;
-    // The target may be showing its owner a pair window: give them time,
-    // but not for ever (a frozen target would hold this up for good).
+    hello_back(link)
+}
+
+/// Waits for the target's answer to `send_hello`. The target may be
+/// showing its owner a pair window: give them time, but not for ever (a
+/// frozen target would hold this up for good).
+pub fn hello_back(link: &mut Link) -> io::Result<()> {
     link.set_read_timeout(Some(PAIR_WAIT))?;
     let answer = link.recv();
     link.set_read_timeout(None)?;
     hello_answer(answer?)
+}
+
+/// How long a PC may stay silent when the other already trusts it. One
+/// that connects as usual speaks at once (the source's Hello, the target's
+/// answer); one whose owner is looking at a pairing code says nothing
+/// until they answer.
+pub const PAIRING_SILENCE: Duration = Duration::from_millis(500);
+
+/// What the person here said about a pairing the other PC asked for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Echo {
+    /// Paired here: go on, once the other PC's owner has paired too.
+    Paired,
+    /// Refused here, and why (for `NotPaired`).
+    Refused(crate::net::protocol::NotPairedWhy),
+    /// The other PC gave up or refused (`stopped`), or nobody answered in
+    /// time.
+    Gone,
+}
+
+/// Shows `link`'s pairing code while the PC at its other end asks its own
+/// owner to pair, this PC trusting it already: it forgot this one (#600).
+/// The code shows on both screens and both owners answer, as when two
+/// new PCs pair. `stopped` says the other PC gave up or refused; how to
+/// see that depends on who else reads the link. Nothing is added here:
+/// this PC trusts it already.
+pub fn show_code_too(
+    link: &Link,
+    address: SocketAddr,
+    who: &str,
+    stopped: &dyn Fn() -> bool,
+) -> Echo {
+    use crate::net::trust::{self, Answer};
+    let code = link.pairing_code();
+    let asked = Instant::now();
+    let stop = || stopped() || asked.elapsed() >= PAIR_WAIT;
+    match trust::ask_once(link.peer_key(), address, &code, who, &stop) {
+        Ok(Answer::Paired) => Echo::Paired,
+        Ok(Answer::Stopped) => Echo::Gone,
+        Ok(Answer::NotPaired(why)) => Echo::Refused(why),
+        Err(err) => {
+            eprintln!("mickey: {err}");
+            Echo::Refused(crate::net::protocol::NotPairedWhy::Declined)
+        }
+    }
 }
 
 /// The source's half of `hello`: says which protocol it speaks.

@@ -11,24 +11,29 @@ only: no arrows or emoji, which Mickey's font may not have.
 
 ## Unreleased
 
+## 0.7.0
+
+- Pairing again shows the code on both PCs and asks on both, even when
+  only one of them had removed the other: before, the PC that still knew
+  the other showed nothing to compare.
 - A PC you removed in Settings can be connected again: removing it could
   leave it half removed, and Connect then said it was already one of this
   PC's PCs (thanks, MR-KOKOS).
-- macOS on Apple Silicon is now supported: share keyboard, mouse,
-  clipboard (keeping copies marked secret on the Mac), and shared sound
-  (macOS 14.2 or newer), with a Menu Bar icon and LaunchAgent autostart.
+- Mickey on the Mac, as a preview: Apple Silicon and macOS 14.2 or
+  newer, with the keyboard and mouse both ways, the clipboard (copies
+  marked secret stay on the Mac) and its sound shared. Not signed by Apple
+  yet; the README says how to install it.
 - Saved peer addresses can use a DNS hostname and port. Mickey resolves the
   name again whenever it reconnects.
 - On x86_64 Linux, Nix users can run Mickey from its flake or install it
   through Home Manager.
 - On Linux, reconnecting a mouse or keyboard while Mickey is running no
   longer requires restarting Mickey.
-
 - Passwords stay on the PC where you copied them: a copy your password
   manager marks as secret (KeePassXC, Bitwarden's desktop app) no longer
-  goes to other PCs, nor into the clipboard history. On Windows, and on
-  Linux with Hyprland, Sway or KDE; turn it off in Settings > General. Thanks to @wendelmax for the idea.
-
+  goes to other PCs, nor into the clipboard history. On Windows, macOS,
+  and Linux with Hyprland, Sway or KDE; turn it off in Settings > General.
+  Thanks to @wendelmax for the idea.
 - Coming back across a screen edge, the cursor stays where it came in:
   it could jump back to where it had left (thanks, EliasNote).
 - Files copied on another PC now arrive in Downloads/Mickey, where you

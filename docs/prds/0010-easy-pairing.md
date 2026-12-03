@@ -94,3 +94,17 @@ crosses, with no terminal and no restart.
   trusts *X* only on *Let in*. Asked once per run, whatever the answer;
   with no window to ask in, *X* stays out. Decided with the owner on
   2026-10-24 (ask once, rather than let it in and notify).
+- **When only one PC forgot the other, both still show the code (#600).**
+  Removing a PC forgets it on that side only. Pairing again used to show
+  the code only on the PC that forgot, because the other still trusted it
+  and answered at once, so nobody could compare two screens. Now a PC that
+  still trusts the other notices it pairing: a source says Hello at once
+  and a target answers it at once, so silence for `PAIRING_SILENCE`
+  (500 ms) means the other side is showing its owner a code. The code
+  then shows on both PCs and both owners answer, as when two new PCs
+  pair; a no on either side ends it. The PC that adds trust must answer
+  on its own screen: a yes that came over the network could be sent by
+  whoever sits in the middle. No new message, so a 0.6.0 PC on either
+  side keeps working. While a PC pairs with another as the one that
+  asked, that PC's own reconnects are answered `Busy` rather than shown
+  a second code. Decided with the owner on 2026-12-02 (both answer).

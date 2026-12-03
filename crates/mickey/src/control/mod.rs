@@ -172,7 +172,7 @@ impl Status {
 pub fn waybar_line(status: Option<&Status>) -> String {
     let Some(status) = status else {
         return format!(
-            r#"{{"text":"{}","tooltip":"{}","class":"off","away":false}}"#,
+            r#"{{"text":"{}","tooltip":"{}","class":"off"}}"#,
             json_escape(mickey_config::i18n::t("waybar.off_text")),
             json_escape(mickey_config::i18n::t("waybar.off_tooltip")),
         );
@@ -184,9 +184,8 @@ pub fn waybar_line(status: Option<&Status>) -> String {
     };
     let text = format!("{focus} · {online}/{}", status.peers.len());
     let tooltip = status.describe();
-    let away = !status.here;
     format!(
-        r#"{{"text":"{}","tooltip":"{}","class":"{class}","away":{away}}}"#,
+        r#"{{"text":"{}","tooltip":"{}","class":"{class}"}}"#,
         json_escape(&text),
         json_escape(tooltip.trim_end())
     )
@@ -660,18 +659,13 @@ mod tests {
     fn waybar_lines_are_json_with_a_class() {
         assert_eq!(
             waybar_line(Some(&status())),
-            r#"{"text":"Win: B · 1/2","tooltip":"focus: Win: B\nin control: another PC\nWindows A: online\nWin: B: offline","class":"remote","away":true}"#
+            r#"{"text":"Win: B · 1/2","tooltip":"focus: Win: B\nin control: another PC\nWindows A: online\nWin: B: offline","class":"remote"}"#
         );
         let home = Status {
             focus: None,
             ..status()
         };
-        let parked: serde_json::Value = serde_json::from_str(&waybar_line(Some(&home))).unwrap();
-        assert_eq!(parked["class"], "local");
-        assert_eq!(parked["away"], true);
-        let active: serde_json::Value =
-            serde_json::from_str(&waybar_line(Some(&Status { here: true, ..home }))).unwrap();
-        assert_eq!(active["away"], false);
+        assert!(waybar_line(Some(&home)).contains(r#""class":"local""#));
         assert!(waybar_line(None).contains(r#""class":"off""#));
     }
 

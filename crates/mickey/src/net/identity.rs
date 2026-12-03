@@ -24,9 +24,6 @@ pub struct Identity {
 impl Identity {
     /// Loads this peer's identity from `dir`, creating it on first run.
     pub fn load_or_create(dir: &Path) -> Result<Identity, String> {
-        if let Some(file) = std::env::var_os("MICKEY_IDENTITY_FILE") {
-            return load(Path::new(&file));
-        }
         let path = dir.join(FILE_NAME);
         if path.exists() {
             return load(&path);

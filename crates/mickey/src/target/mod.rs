@@ -273,7 +273,6 @@ pub(super) fn serve_source(
         eprintln!("mickey: {err}; the source will not see this PC's monitors");
         Vec::new()
     });
-    let manage_cursor = std::env::var_os("MICKEY_MANAGE_CURSOR").is_some();
     let output = |effect| {
         let mut emitter = emitter.lock_anyway();
         match effect {
@@ -289,12 +288,11 @@ pub(super) fn serve_source(
             // Nobody listens when this PC only waits to be controlled.
             transport::Effect::Controlled(here) => {
                 clipboard::sync::focus_changed(grants, peer.ip(), here);
-                if !manage_cursor {
-                    if here {
-                        emit::unpark();
-                    } else {
-                        emit::park();
-                    }
+                // The keyboard and mouse went elsewhere: the cursor too.
+                if here {
+                    emit::unpark();
+                } else {
+                    emit::park();
                 }
                 let _ = target_news.send(source::TargetNews::Controlled(here));
                 Ok(())

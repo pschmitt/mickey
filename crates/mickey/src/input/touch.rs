@@ -197,6 +197,46 @@ pub enum PadEvent {
     Translated { pad: u8, event: InputEvent },
     /// Its raw events, up to and including a `SYN_REPORT` (or a full frame).
     Frame(TouchFrame),
+    /// The touchpad went (unplugged, or a Bluetooth pad asleep): whatever
+    /// it held down on another PC is let go there, and `pad` is free again.
+    Detached { pad: u8 },
+}
+
+/// The pad ids in use, one bit each. A touchpad takes the lowest free id
+/// and gives it back when its reader ends, so a pad plugged in again gets
+/// the same id, and the other PC the same virtual touchpad.
+pub struct PadIds(std::sync::atomic::AtomicU8);
+
+impl PadIds {
+    pub const fn new() -> PadIds {
+        PadIds(std::sync::atomic::AtomicU8::new(0))
+    }
+
+    /// The lowest free id, now taken; `None` when all `MAX_PADS` are: that
+    /// pad then only sends what a mouse sends.
+    pub fn take(&self) -> Option<u8> {
+        use std::sync::atomic::Ordering;
+        let mut used = self.0.load(Ordering::Acquire);
+        loop {
+            let pad = (0..MAX_PADS).find(|pad| used & (1 << pad) == 0)?;
+            match self.0.compare_exchange_weak(
+                used,
+                used | (1 << pad),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(pad),
+                Err(now) => used = now,
+            }
+        }
+    }
+
+    pub fn give_back(&self, pad: u8) {
+        if pad < MAX_PADS {
+            self.0
+                .fetch_and(!(1 << pad), std::sync::atomic::Ordering::AcqRel);
+        }
+    }
 }
 
 /// The fingers down on one touchpad, followed through its raw events, so a
@@ -386,6 +426,25 @@ impl VirtualPads {
         device.flush()
     }
 
+    /// The source's `pad` went: its fingers and buttons are let go, then its
+    /// virtual touchpad removed.
+    pub fn close(&mut self, pad: u8) -> std::io::Result<()> {
+        let Some(slot) = self.pads.get_mut(usize::from(pad)) else {
+            return Ok(());
+        };
+        let lifted = match slot.as_mut() {
+            Some((geometry, device)) => {
+                for event in lift_all(geometry.slots) {
+                    device.emit(u16::from(event.kind), event.code, event.value);
+                }
+                device.flush()
+            }
+            None => Ok(()),
+        };
+        *slot = None;
+        lifted
+    }
+
     /// Lifts every finger and lets go of every button, on every pad: the
     /// keyboard and mouse left, so nothing may stay pressed here.
     pub fn lift(&mut self) -> std::io::Result<()> {
@@ -418,6 +477,10 @@ impl VirtualPads {
     }
 
     pub fn emit(&mut self, _frame: &TouchFrame) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    pub fn close(&mut self, _pad: u8) -> std::io::Result<()> {
         Ok(())
     }
 
@@ -578,6 +641,21 @@ mod tests {
         assert_eq!(events.last(), Some(&TouchEvent::syn()));
         assert!(events.contains(&abs(ABS_MT_TRACKING_ID, -1)));
         assert!(events.contains(&key(BTN_LEFT, 0)));
+    }
+
+    #[test]
+    fn a_pad_plugged_in_again_gets_its_id_back() {
+        let ids = PadIds::new();
+        assert_eq!(ids.take(), Some(0));
+        assert_eq!(ids.take(), Some(1));
+        ids.give_back(0);
+        assert_eq!(ids.take(), Some(0), "the lowest free id, not the next");
+        assert_eq!(ids.take(), Some(2));
+        assert_eq!(ids.take(), Some(3));
+        assert_eq!(ids.take(), None, "only MAX_PADS at once");
+        ids.give_back(2);
+        ids.give_back(200);
+        assert_eq!(ids.take(), Some(2));
     }
 
     #[test]

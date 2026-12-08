@@ -318,6 +318,10 @@ pub(super) fn serve_source(
             },
             transport::Effect::Touch(frame) => pads.emit(&frame),
             transport::Effect::TouchLift => pads.lift(),
+            transport::Effect::TouchpadClose { pad } => {
+                println!("mickey: {peer}'s touchpad {pad} went; its virtual touchpad too");
+                pads.close(pad)
+            }
         }
     };
     // Newer monitors than the last sent, for `serve` to pass on.

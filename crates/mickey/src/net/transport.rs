@@ -275,6 +275,16 @@ pub enum Effect {
     Touch(TouchFrame),
     /// Lift every finger and button on the virtual touchpads.
     TouchLift,
+    /// The source's touchpad went: let go of it and remove its virtual one.
+    TouchpadClose {
+        pad: u8,
+    },
+}
+
+/// A button held on touchpad `pad`, as one `HeldSet` code for all pads:
+/// buttons are below 0x200, pads below 4.
+fn pad_button(pad: u8, code: u16) -> u16 {
+    u16::from(pad) << 12 | code
 }
 
 /// Serves one source until it disconnects, passing every input event to
@@ -411,10 +421,16 @@ pub fn serve(
                             touch::BTN_LEFT | touch::BTN_RIGHT | touch::BTN_MIDDLE
                         )
                     {
-                        pad_buttons.set(event.code, event.value != 0);
+                        pad_buttons.set(pad_button(frame.pad, event.code), event.value != 0);
                     }
                 }
                 act(Effect::Touch(frame));
+            }
+            Message::TouchpadGone { pad } => {
+                for code in [touch::BTN_LEFT, touch::BTN_RIGHT, touch::BTN_MIDDLE] {
+                    pad_buttons.set(pad_button(pad, code), false);
+                }
+                act(Effect::TouchpadClose { pad });
             }
             Message::Ping { id } => {
                 if let Err(err) = link.send(&Message::Pong { id }) {
@@ -497,6 +513,14 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::thread;
+
+    #[test]
+    fn each_pad_holds_its_own_buttons() {
+        let left = [0, 1, 3].map(|pad| pad_button(pad, touch::BTN_LEFT));
+        assert_eq!(left[0], touch::BTN_LEFT);
+        assert!(left[0] != left[1] && left[1] != left[2]);
+        assert_ne!(pad_button(0, touch::BTN_RIGHT), left[1]);
+    }
 
     /// What the fake target returns: how `serve` ended and what it emitted.
     type Outcome = (io::Result<()>, Vec<InputEvent>);

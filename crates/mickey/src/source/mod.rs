@@ -60,23 +60,31 @@ const RETRY_EVERY: Duration = Duration::from_secs(5);
 /// gone: frozen or unplugged, it must not keep the keyboard and mouse.
 const SILENT_LIMIT: Duration = Duration::from_secs(4);
 
-/// A touchpad that can be passed through is here as `pad`: every peer is
-/// asked whether it takes it whole, and answers with `TouchpadReady`.
+/// A touchpad that can be passed through is here as `pad` (`Some`
+/// geometry): every peer is asked whether it takes it whole, and answers
+/// with `TouchpadReady`. Or it went (`None`): the peers that took it let go
+/// of what it held and remove their virtual touchpad.
 fn attach_pad(
     pads: &mut [Option<(Geometry, Mirror)>],
     peers: &mut [Peer],
     pad: u8,
-    geometry: Geometry,
+    geometry: Option<Geometry>,
 ) {
     let Some(slot) = pads.get_mut(usize::from(pad)) else {
         return;
     };
-    *slot = Some((geometry, Mirror::new()));
+    *slot = geometry.map(|geometry| (geometry, Mirror::new()));
     for peer in peers.iter_mut() {
-        peer.pad_ready[usize::from(pad)] = false;
-        if let Some(link) = &mut peer.link {
-            let _ = link.send(&Message::Touchpad { pad, geometry });
-        }
+        let took = std::mem::take(&mut peer.pad_ready[usize::from(pad)]);
+        peer.pad_synced[usize::from(pad)] = false;
+        let Some(link) = &mut peer.link else {
+            continue;
+        };
+        let _ = match geometry {
+            Some(geometry) => link.send(&Message::Touchpad { pad, geometry }),
+            None if took => link.send(&Message::TouchpadGone { pad }),
+            None => Ok(()),
+        };
     }
 }
 
@@ -890,8 +898,9 @@ pub fn run(
                 }
             }
             Ok(Wake::Pad(PadEvent::Attached { pad, geometry })) => {
-                pad_attached = Some((pad, geometry));
+                pad_attached = Some((pad, Some(geometry)));
             }
+            Ok(Wake::Pad(PadEvent::Detached { pad })) => pad_attached = Some((pad, None)),
             Ok(Wake::Pad(PadEvent::Frame(frame))) => {
                 if let Some((_, mirror)) = pads
                     .get_mut(usize::from(frame.pad))

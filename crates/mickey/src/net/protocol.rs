@@ -16,7 +16,8 @@ use std::fmt;
 /// 2: messages travel inside the secure link (PRD 0002).
 /// 3: `Monitors`, `Enter` and `Leave` (PRD 0005), `Focus` (PRD 0009); later
 /// `Arrange`, `Refused`, `Picked` and `NotPaired`, and the touchpad passed
-/// through (`Touchpad`, `TouchpadReady`, `Touch`, `Push`), without a new
+/// through (`Touchpad`, `TouchpadReady`, `Touch`, `Push`, `TouchpadGone`),
+/// without a new
 /// number.
 pub const VERSION: u8 = 3;
 
@@ -99,6 +100,11 @@ pub enum Message {
     },
     /// To the target: raw events of a touchpad passed through.
     Touch(TouchFrame),
+    /// To the target: my touchpad `pad` went (unplugged); let go of what it
+    /// held and remove its virtual touchpad.
+    TouchpadGone {
+        pad: u8,
+    },
     /// To the target: the cursor motion the touchpad just made, for the edge
     /// check only; the virtual touchpad already moves the cursor.
     Push {
@@ -138,6 +144,7 @@ const TOUCHPAD: u8 = 17;
 const TOUCHPAD_READY: u8 = 18;
 const TOUCH: u8 = 19;
 const PUSH: u8 = 20;
+const TOUCHPAD_GONE: u8 = 21;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum DecodeError {
@@ -246,6 +253,7 @@ pub fn encode(message: &Message, frame: &mut [u8; MAX_FRAME]) -> usize {
             }
         }
         Message::TouchpadReady { pad, ok } => put(&[TOUCHPAD_READY, pad, u8::from(ok)]),
+        Message::TouchpadGone { pad } => put(&[TOUCHPAD_GONE, pad]),
         Message::Touch(frame) => {
             let events = frame.events();
             put(&[TOUCH, frame.pad, events.len() as u8]);
@@ -395,6 +403,10 @@ pub fn decode(body: &[u8]) -> Result<Message, DecodeError> {
         PUSH => {
             let (dx, dy) = two_i32(kind, payload)?;
             Message::Push { dx, dy }
+        }
+        TOUCHPAD_GONE => {
+            let [pad] = exact(kind, payload)?;
+            Message::TouchpadGone { pad }
         }
         FOCUS => {
             let [here] = exact(kind, payload)?;
@@ -547,6 +559,7 @@ mod tests {
             },
         });
         round_trip(Message::TouchpadReady { pad: 3, ok: false });
+        round_trip(Message::TouchpadGone { pad: 1 });
         round_trip(Message::Push { dx: -5, dy: 7 });
         round_trip(Message::Touch(TouchFrame::new(0)));
         let mut full = TouchFrame::new(2);

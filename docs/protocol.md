@@ -121,6 +121,7 @@ PC whose keyboard is in use), T the target side.
 | 18 | `TouchpadReady` | T → S | `pad: u8`, `ok: u8` | The virtual touchpad for `pad` is made, or not (not Linux, or a desktop that does not report the real cursor): keep sending what a mouse sends |
 | 19 | `Touch` | S → T | `pad, count: u8`, then `count` (at most 32) times `kind: u8`, `code: u16`, `value: i32` | Raw evdev events of a touchpad passed through, `SYN_REPORT` included; the target keeps only touchpad events, in range |
 | 20 | `Push` | S → T | `dx: i32`, `dy: i32` | The motion a touchpad passed through made, for the target's edge check only: its virtual touchpad moved the cursor already |
+| 21 | `TouchpadGone` | S → T | `pad: u8` | My touchpad `pad` went (unplugged, asleep): let go of what it held and remove its virtual touchpad |
 
 Decoding never panics: an unknown type, a payload of the wrong length or a
 boolean that is not 0 or 1 is a `DecodeError`, which closes the link.
@@ -142,6 +143,11 @@ The first `Touch` after the focus arrives replays the fingers already down
 (`touch::Mirror`), so a stroke that crosses an edge goes on. `Focus { here:
 0 }`, `ReleaseAll` and the end of the connection lift every finger on the
 virtual touchpads.
+
+A pad that goes (unplugged, a Bluetooth pad asleep) sends `TouchpadGone` to
+the peers that took it, which let go of what it held and remove its virtual
+touchpad. Pad ids are reused, lowest free first, so a pad plugged in again
+usually gets its old id back.
 
 ### Hello and the version
 

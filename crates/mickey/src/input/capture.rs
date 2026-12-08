@@ -17,7 +17,6 @@ use crate::threads::LockAnyway;
 use mickey_config as config;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
@@ -201,10 +200,27 @@ fn geometry_of(device: &Device) -> io::Result<Option<Geometry>> {
     Ok(geometry.is_sane().then_some(geometry))
 }
 
-/// The id the next touchpad passed through gets. They wrap at
-/// `touch::MAX_PADS`: a pad plugged in again much later may take an old
-/// one's id, and the other PC then remakes that virtual pad.
-static NEXT_PAD: AtomicU8 = AtomicU8::new(0);
+/// The ids of the touchpads passed through right now.
+static PAD_IDS: touch::PadIds = touch::PadIds::new();
+
+/// A touchpad's id while its reader runs. However the reader ends (the pad
+/// unplugged, Mickey quitting, a panic), the source hears the pad went, so
+/// nothing it held stays down on another PC, and the id is free again.
+struct PadGuard<T: From<PadEvent>> {
+    pad: u8,
+    events: Sender<T>,
+}
+
+impl<T: From<PadEvent>> Drop for PadGuard<T> {
+    fn drop(&mut self) {
+        // Said before the id is free, so a pad plugged in again (which
+        // takes it) is announced after this one went.
+        let _ = self
+            .events
+            .send(T::from(PadEvent::Detached { pad: self.pad }));
+        PAD_IDS.give_back(self.pad);
+    }
+}
 
 /// Marks which touchpads forward to other PCs (`forward = false` in
 /// `config.toml` keeps a touchpad local). Called by the source after
@@ -264,17 +280,23 @@ pub(super) fn spawn_reader<T: From<InputEvent> + From<PadEvent> + Send + 'static
     // A multitouch pad also sends its raw events, as frames of `pad`, and
     // what it translates is marked as the pad's, so the source can choose
     // per PC which of the two it sends.
-    let pad = found.geometry.map(|geometry| {
-        let pad = NEXT_PAD.fetch_add(1, Ordering::Relaxed) % touch::MAX_PADS;
+    let guard = found.geometry.and_then(|geometry| {
+        let pad = PAD_IDS.take()?;
         let _ = events.send(T::from(PadEvent::Attached { pad, geometry }));
-        pad
+        Some(PadGuard {
+            pad,
+            events: events.clone(),
+        })
     });
+    let pad = guard.as_ref().map(|guard| guard.pad);
     let wrap = move |event: InputEvent| match pad {
         Some(pad) => T::from(PadEvent::Translated { pad, event }),
         None => T::from(event),
     };
     let mut frame = pad.map(TouchFrame::new);
     crate::threads::spawn("capture", move || {
+        // Dropped when this thread ends, on every path.
+        let _guard = guard;
         while running.strong_count() != 0 {
             // Wait for events, but at most until the touchpad's next
             // tap timer fires, so it gets to run even when the pad is

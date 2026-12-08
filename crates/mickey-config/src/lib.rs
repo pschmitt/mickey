@@ -60,6 +60,7 @@ language = "auto"                    # or en, pt-BR, pt-PT
 [this_pc]
 controls_others = true     # send this PC's keyboard and mouse to the peers
 controlled = true          # let paired peers drive this PC
+follow_cursor = false      # this PC's keyboard goes where a peer's cursor goes
 listen = "0.0.0.0:4242"    # where peers connect to this PC
 "#;
 
@@ -123,6 +124,12 @@ pub struct ThisPc {
     /// different keyboard may want others.
     #[serde(default = "yes")]
     pub share_hotkeys: bool,
+    /// This PC's keyboard and mouse follow another PC's cursor: when a
+    /// peer's cursor leaves this PC, they go to that peer; when it comes
+    /// back, they come home. For a keyboard on one PC and a touchpad on
+    /// another. Off by default.
+    #[serde(default)]
+    pub follow_cursor: bool,
 }
 
 impl ThisPc {
@@ -155,6 +162,7 @@ impl Default for ThisPc {
             listen: default_listen(),
             name: None,
             share_hotkeys: true,
+            follow_cursor: false,
         }
     }
 }
@@ -541,6 +549,13 @@ mod tests {
         assert!(Config::empty().this_pc.share_hotkeys);
         let config = parse("[this_pc]\nshare_hotkeys = false\n").unwrap();
         assert!(!config.this_pc.share_hotkeys);
+    }
+
+    #[test]
+    fn the_keyboard_follows_a_peers_cursor_only_when_asked() {
+        assert!(!Config::empty().this_pc.follow_cursor);
+        let config = parse("[this_pc]\nfollow_cursor = true\n").unwrap();
+        assert!(config.this_pc.follow_cursor);
     }
 
     #[test]

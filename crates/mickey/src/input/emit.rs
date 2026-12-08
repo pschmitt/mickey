@@ -321,6 +321,14 @@ impl Emitter {
     }
 }
 
+/// This PC's own keyboard and mouse came home across an edge, the cursor
+/// put where they landed: a peer's focus news after this must not put it
+/// back where it was parked from (with `follow_cursor`, this PC's keyboard
+/// follows right behind and brought it back to where it left).
+pub fn forget_parked() {
+    PARKED.unpark();
+}
+
 /// Moves the cursor out of sight while another PC has the keyboard and
 /// mouse: into the bottom-right corner, where only its tip's pixel shows.
 /// Nothing is hidden for real, so a crash never leaves the owner without a

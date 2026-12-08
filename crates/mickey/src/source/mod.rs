@@ -117,8 +117,9 @@ enum Wake {
     /// Esc, or why the window could not run.
     Pick(Result<Option<usize>, String>),
     Control(Request),
-    /// A peer's keyboard and mouse came over to this PC, or left.
-    Controlled(bool),
+    /// A peer's keyboard and mouse came over to this PC, or left: from
+    /// this address, with this key.
+    Controlled(bool, std::net::IpAddr, [u8; 32]),
     /// A pick in the tray icon's menu.
     Tray(tray::Click),
     /// The peer at this address placed itself on this PC's desktop.
@@ -244,8 +245,13 @@ fn status_of(focus: Option<usize>, here: bool, update: Option<String>, peers: &[
 
 /// What the target passes on to the source.
 pub enum TargetNews {
-    /// A peer's keyboard and mouse came over to this PC, or left (PRD 0009).
-    Controlled(bool),
+    /// A peer's keyboard and mouse came over to this PC, or left (PRD 0009),
+    /// and which peer: its address, and its key.
+    Controlled {
+        here: bool,
+        from: std::net::IpAddr,
+        key: [u8; 32],
+    },
     /// The peer at this address placed itself on this PC's desktop.
     Arranged {
         from: std::net::IpAddr,
@@ -367,6 +373,9 @@ pub fn run(
     if share == config::Share::Off {
         forget_received(history.as_ref());
     }
+    let loaded_follow = loaded
+        .as_ref()
+        .is_some_and(|config| config.this_pc.follow_cursor);
     // Who listens, to every peer as its data link opens (PRD 0012).
     let mut audio = loaded.map(|config| config.audio).unwrap_or_default();
     if let Some(data_links) = &data_links {
@@ -399,7 +408,7 @@ pub fn run(
         crate::threads::spawn("target news", move || {
             for news in target_news {
                 let woken = match news {
-                    TargetNews::Controlled(here) => Wake::Controlled(here),
+                    TargetNews::Controlled { here, from, key } => Wake::Controlled(here, from, key),
                     TargetNews::Arranged { from, position } => Wake::Arranged(from, position),
                     TargetNews::Group { members, by } => Wake::Group(members, by),
                     TargetNews::Hotkeys { lines, from } => Wake::Hotkeys(lines, from),
@@ -418,6 +427,12 @@ pub fn run(
     let mut came_from: Option<usize> = None;
     // The owner pressed that hotkey: done at the top of the next turn.
     let mut bring = false;
+    // `[this_pc] follow_cursor`: this PC's keyboard and mouse go where a
+    // peer's cursor goes. What that peer's cursor did last (it arrived
+    // here, or left), and its address and key: done at the top of the next
+    // turn, once the peers can be looked at.
+    let mut follow_cursor = loaded_follow;
+    let mut followed: Option<(bool, std::net::IpAddr, [u8; 32])> = None;
     // A hotkey being recorded: what was heard, where to answer, since when.
     let mut recording: Option<(Recording, Sender<String>, Instant)> = None;
     // The tray icon (PRD 0009); Mickey works the same without one.
@@ -805,6 +820,19 @@ pub fn run(
                 Focus::Remote(index) if peers[index].pad_ready[pad] => Some(index),
                 _ => None,
             });
+        // The peer whose cursor arrived here or left, and which: looked up
+        // by key, then by address, before `act` borrows the peers.
+        let follow = followed.take().and_then(|(here, from, key)| {
+            peers
+                .iter()
+                .position(|peer| peer.key == Some(key))
+                .or_else(|| {
+                    peers
+                        .iter()
+                        .position(|peer| peer.address.is_some_and(|address| address.ip() == from))
+                })
+                .map(|index| (here, index, peers[index].name.clone()))
+        });
         // What a touchpad passed whole sends, once `act` lets go of the peers.
         let mut pad_frame = None;
         let mut pad_push = None;
@@ -835,6 +863,25 @@ pub fn run(
         // focus machine moves from one peer to the other the usual way.
         if home_at.is_some() || hop.is_some() || refused {
             focus_machine.go_home(&mut act);
+        }
+        // `follow_cursor`: the peer's cursor left this PC, so this PC's
+        // keyboard and mouse go to it, unless they are away already; it
+        // came back, so they come home, if they had gone to that peer.
+        match follow {
+            Some((false, index, name)) if focus_machine.focus() == Focus::Local => {
+                println!("mickey: {name}'s cursor left; this PC's keyboard follows it");
+                focus_machine.go_to(Some(index), &online);
+            }
+            Some((true, index, name))
+                if matches!(
+                    focus_machine.focus(),
+                    Focus::Remote(at) | Focus::WaitingForKeysUp(at) if at == index
+                ) =>
+            {
+                println!("mickey: {name}'s cursor is back; so is this PC's keyboard");
+                focus_machine.go_home(&mut act);
+            }
+            _ => {}
         }
         // 0 is this PC; `i + 1` is peer `i`; anything else is "none".
         match remote_pick.map(usize::from) {
@@ -933,7 +980,12 @@ pub fn run(
                     pushed = edge_check.feed((dx, dy));
                 }
             }
-            Ok(Wake::Controlled(here)) => in_control.peer_says(here),
+            Ok(Wake::Controlled(here, from, key)) => {
+                in_control.peer_says(here);
+                if follow_cursor {
+                    followed = Some((here, from, key));
+                }
+            }
             // These are handled below, once `act` no longer borrows the peers.
             Ok(Wake::Arranged(from, position)) => placed = Some((from, position)),
             Ok(Wake::Group(members, by)) => heard_map = Some((members, by)),
@@ -1142,6 +1194,7 @@ pub fn run(
                     forget_received(history.as_ref());
                 }
                 share = config.clipboard.share;
+                follow_cursor = config.this_pc.follow_cursor;
             }
             // Everyone gets the new places, not only the PCs moved.
             shared_with.clear();
@@ -1313,6 +1366,9 @@ pub fn run(
         // On Windows and macOS the hook/grab guard places it as it lets the
         // mouse go (`Grabbed::landing`): placed from here, motion swallowed
         // before could land after it and pull the cursor back (#554).
+        if home_at.is_some() {
+            crate::input::emit::forget_parked();
+        }
         #[cfg(not(any(windows, target_os = "macos")))]
         if let Some((x, y)) = home_at {
             match crate::input::emit::place(x, y) {

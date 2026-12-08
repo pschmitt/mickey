@@ -14,6 +14,7 @@ pub mod keymap;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod keymap_macos;
 pub mod record;
+pub mod touch;
 #[cfg(target_os = "linux")]
 pub mod touchpad;
 #[cfg(target_os = "linux")]
@@ -41,7 +42,7 @@ pub use windows::cursor_now;
 #[cfg(target_os = "linux")]
 mod linux {
     use super::*;
-    use crate::input::capture;
+    use crate::input::{capture, touch};
     use crate::platform::linux::Grab;
     use crate::threads::LockAnyway;
     use async_io::Async;
@@ -155,7 +156,7 @@ mod linux {
             })
         }
 
-        pub fn start<T: From<InputEvent> + Send + 'static>(
+        pub fn start<T: From<InputEvent> + From<touch::PadEvent> + Send + 'static>(
             &self,
             events: Sender<T>,
             touchpad: &config::Touchpad,

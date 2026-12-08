@@ -9,6 +9,7 @@
 //! fire even when the touchpad sends nothing more.
 
 use crate::input::event::InputEvent;
+use crate::input::touch::{self, Axis, Geometry, PadEvent, TouchEvent, TouchFrame};
 use crate::input::touchpad::{ButtonMap, Moves, Settings, Touchpad};
 use crate::input::touchpad_prefs;
 use crate::platform::linux::{Device, RawEvent};
@@ -16,6 +17,7 @@ use crate::threads::LockAnyway;
 use mickey_config as config;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
@@ -39,6 +41,10 @@ const KEY_Z: u16 = 44;
 pub(crate) const BTN_LEFT: u16 = 0x110;
 /// Exactly one finger is on the touchpad.
 const BTN_TOOL_FINGER: u16 = 0x145;
+const ABS_MT_SLOT: u16 = 0x2f;
+const ABS_MT_POSITION_X: u16 = 0x35;
+const ABS_MT_TRACKING_ID: u16 = 0x39;
+const INPUT_PROP_BUTTONPAD: u16 = 2;
 /// Mouse buttons are 0x110 (left) to 0x117; everything below 0x100 is a key.
 const MOUSE_BUTTONS: std::ops::RangeInclusive<u16> = 0x110..=0x117;
 /// One wheel notch in hi-res units.
@@ -72,6 +78,10 @@ pub struct Found {
     hi_res_wheel: bool,
     /// Touchpad units per millimetre on X and Y.
     resolution: [i32; 2],
+    /// A multitouch touchpad's shape, so another PC can make a virtual one
+    /// like it and get its raw events (`touch.rs`). `None` for anything
+    /// else, which only ever sends what a mouse sends.
+    geometry: Option<Geometry>,
     /// Whether the touchpad (when this is one) forwards to other PCs or
     /// stays local. `config.toml`'s `forward = false` keeps a touchpad on
     /// this PC: it is read but never grabbed, so its cursor keeps moving
@@ -139,6 +149,7 @@ fn classify(path: &Path) -> io::Result<Option<Found>> {
         return Ok(None);
     };
     let mut resolution = [0; 2];
+    let mut geometry = None;
     if kind == Kind::Touchpad {
         for (axis, value) in [ABS_X, ABS_Y].into_iter().zip(&mut resolution) {
             *value = match device.abs_resolution(axis)? {
@@ -146,6 +157,7 @@ fn classify(path: &Path) -> io::Result<Option<Found>> {
                 units => units,
             };
         }
+        geometry = geometry_of(&device)?;
     }
     Ok(Some(Found {
         path: path.to_path_buf(),
@@ -153,11 +165,46 @@ fn classify(path: &Path) -> io::Result<Option<Found>> {
         hi_res_wheel: device.supports(EV_REL, REL_WHEEL_HI_RES)?,
         kind,
         resolution,
+        geometry,
         device: Arc::new(device),
         // Default: forward; the source adjusts this once it has config.
         forward: true,
     }))
 }
+
+/// The shape of a multitouch touchpad, or `None` for one without slots
+/// (an old single-touch pad), which another PC's libinput could not read
+/// as the same pad.
+fn geometry_of(device: &Device) -> io::Result<Option<Geometry>> {
+    for code in [ABS_MT_SLOT, ABS_MT_POSITION_X, ABS_MT_TRACKING_ID] {
+        if !device.supports(EV_ABS, code)? {
+            return Ok(None);
+        }
+    }
+    let axis = |code| -> io::Result<Axis> {
+        let [_, min, max, _, _, resolution] = device.abs_info(code)?;
+        Ok(Axis {
+            min,
+            max,
+            resolution,
+        })
+    };
+    let [_, _, last_slot, ..] = device.abs_info(ABS_MT_SLOT)?;
+    let geometry = Geometry {
+        x: axis(ABS_X)?,
+        y: axis(ABS_Y)?,
+        slots: u8::try_from(last_slot.saturating_add(1))
+            .unwrap_or(touch::MAX_SLOTS)
+            .min(touch::MAX_SLOTS),
+        buttonpad: device.has_property(INPUT_PROP_BUTTONPAD)?,
+    };
+    Ok(geometry.is_sane().then_some(geometry))
+}
+
+/// The id the next touchpad passed through gets. They wrap at
+/// `touch::MAX_PADS`: a pad plugged in again much later may take an old
+/// one's id, and the other PC then remakes that virtual pad.
+static NEXT_PAD: AtomicU8 = AtomicU8::new(0);
 
 /// Marks which touchpads forward to other PCs (`forward = false` in
 /// `config.toml` keeps a touchpad local). Called by the source after
@@ -203,7 +250,7 @@ pub fn touchpad_settings(config: &config::Touchpad, device: &str) -> Settings {
 }
 
 /// Starts a reader for one device. The handle lets discovery retry a failed reader.
-pub(super) fn spawn_reader<T: From<InputEvent> + Send + 'static>(
+pub(super) fn spawn_reader<T: From<InputEvent> + From<PadEvent> + Send + 'static>(
     found: &Found,
     events: Sender<T>,
     config: &config::Touchpad,
@@ -214,6 +261,19 @@ pub(super) fn spawn_reader<T: From<InputEvent> + Send + 'static>(
     let device = Arc::clone(&found.device);
     let mut translator = Translator::new(found, config, keyboard, last_key);
     let mut batch = Vec::with_capacity(64);
+    // A multitouch pad also sends its raw events, as frames of `pad`, and
+    // what it translates is marked as the pad's, so the source can choose
+    // per PC which of the two it sends.
+    let pad = found.geometry.map(|geometry| {
+        let pad = NEXT_PAD.fetch_add(1, Ordering::Relaxed) % touch::MAX_PADS;
+        let _ = events.send(T::from(PadEvent::Attached { pad, geometry }));
+        pad
+    });
+    let wrap = move |event: InputEvent| match pad {
+        Some(pad) => T::from(PadEvent::Translated { pad, event }),
+        None => T::from(event),
+    };
+    let mut frame = pad.map(TouchFrame::new);
     crate::threads::spawn("capture", move || {
         while running.strong_count() != 0 {
             // Wait for events, but at most until the touchpad's next
@@ -234,11 +294,28 @@ pub(super) fn spawn_reader<T: From<InputEvent> + Send + 'static>(
                         // Unplugged, or a Bluetooth mouse asleep: `wait`
                         // would keep saying it is readable and this loop
                         // would spin, so this reader ends, as before.
-                        Err(_) => return translator.let_go(&events),
+                        Err(_) => {
+                            return translator.let_go(|event| {
+                                let _ = events.send(wrap(event));
+                            });
+                        }
                     }
                     for &raw in &batch {
+                        if let Some(frame) = frame.as_mut()
+                            && TouchEvent::is_passed(raw.kind, raw.code)
+                        {
+                            frame.push(TouchEvent {
+                                kind: raw.kind as u8,
+                                code: raw.code,
+                                value: raw.value,
+                            });
+                            if raw.kind == EV_SYN || frame.is_full() {
+                                closed |= events.send(T::from(PadEvent::Frame(*frame))).is_err();
+                                frame.count = 0;
+                            }
+                        }
                         translator.feed(raw, |event| {
-                            closed |= events.send(T::from(event)).is_err();
+                            closed |= events.send(wrap(event)).is_err();
                         });
                         if closed {
                             return;
@@ -264,7 +341,7 @@ pub(super) fn spawn_reader<T: From<InputEvent> + Send + 'static>(
             // its tick, so a tap whose time is up lets go of its button
             // even when the pad sends nothing more.
             translator.tick(|event| {
-                closed |= events.send(T::from(event)).is_err();
+                closed |= events.send(wrap(event)).is_err();
             });
             if closed {
                 return;
@@ -327,11 +404,9 @@ impl Translator {
 
     /// A reader that ends lets go of its touchpad's tap button, if one is
     /// down, so the other PC does not keep it pressed.
-    fn let_go<T: From<InputEvent>>(&mut self, events: &Sender<T>) {
+    fn let_go(&mut self, mut out: impl FnMut(InputEvent)) {
         if let Some(touchpad) = self.touchpad.as_mut() {
-            touchpad.let_go(&mut |event| {
-                let _ = events.send(T::from(event));
-            });
+            touchpad.let_go(&mut out);
         }
     }
 

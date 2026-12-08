@@ -3,6 +3,7 @@
 
 use super::RETRY_EVERY;
 use crate::clipboard::sync::DataLinks;
+use crate::input::touch;
 use crate::monitors::Monitor;
 use crate::net::identity::Identity;
 use crate::net::latency::{self, Latency};
@@ -37,6 +38,12 @@ pub(super) struct Peer {
     pub(super) new_key: bool,
     /// The Mickey version it runs, once its data link said (PRD 0013).
     pub(super) version: Option<String>,
+    /// Per touchpad of this PC: the peer made a virtual one, so it gets the
+    /// pad's raw events instead of what a mouse sends (`input/touch.rs`).
+    pub(super) pad_ready: [bool; touch::MAX_PADS as usize],
+    /// Per touchpad: the fingers already down were replayed to it since the
+    /// focus came, so its raw events make sense there.
+    pub(super) pad_synced: [bool; touch::MAX_PADS as usize],
 }
 
 impl Peer {
@@ -58,6 +65,8 @@ impl Peer {
             monitors: Vec::new(),
             new_key: false,
             version: None,
+            pad_ready: [false; touch::MAX_PADS as usize],
+            pad_synced: [false; touch::MAX_PADS as usize],
         }
     }
 }
@@ -430,6 +439,8 @@ pub(super) enum News {
     Refused,
     /// The owner picked a card in the switcher shown on the peer.
     Picked(u8),
+    /// The peer made a virtual touchpad for this pad, or cannot.
+    TouchpadReady(u8, bool),
 }
 
 /// Reads what a peer sends, on its own thread, and passes it on as
@@ -448,6 +459,7 @@ pub(super) fn read_peer(index: usize, link: &Link, news: &Sender<(usize, News)>,
                 Message::Leave { x, y } => News::Leave(x, y),
                 Message::Refused => News::Refused,
                 Message::Picked { card } => News::Picked(card),
+                Message::TouchpadReady { pad, ok } => News::TouchpadReady(pad, ok),
                 _ => continue,
             };
             if news.send((index, item)).is_err() {

@@ -4,6 +4,7 @@ use super::invalid;
 use crate::edges;
 use crate::input::event::InputEvent;
 use crate::input::held::HeldSet;
+use crate::input::touch::{self, Geometry, TouchFrame};
 use crate::monitors::Monitor;
 use crate::net::identity::Identity;
 use crate::net::protocol::{Message, VERSION};
@@ -251,6 +252,8 @@ fn accept_paired(
 
 /// What the target does for the source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// `Touch` is a fixed array on purpose: boxing it would allocate per event.
+#[allow(clippy::large_enum_variant)]
 pub enum Effect {
     Input(InputEvent),
     /// Put the cursor at this point of the desktop.
@@ -263,6 +266,15 @@ pub enum Effect {
     Controlled(bool),
     /// The source sits at this point of this PC's desktop (PRD 0005).
     Arranged([i32; 2]),
+    /// Make a virtual touchpad for the source's `pad`, to pass it through.
+    TouchpadOpen {
+        pad: u8,
+        geometry: Geometry,
+    },
+    /// Raw events for a virtual touchpad.
+    Touch(TouchFrame),
+    /// Lift every finger and button on the virtual touchpads.
+    TouchLift,
 }
 
 /// Serves one source until it disconnects, passing every input event to
@@ -307,6 +319,8 @@ pub fn serve(
     let mut refused_at = None;
     let mut keys = HeldSet::new();
     let mut buttons = HeldSet::new();
+    // Buttons held on a touchpad passed through: a drag too.
+    let mut pad_buttons = HeldSet::new();
     let result = loop {
         let message = match link.recv() {
             Ok(message) => message,
@@ -331,24 +345,37 @@ pub fn serve(
             break Err(invalid("this PC forgot the peer".into()));
         }
         match message {
-            Message::Input(event) => {
-                match event {
-                    InputEvent::Key { code, pressed } => keys.set(code, pressed),
-                    InputEvent::Button { code, pressed } => buttons.set(code, pressed),
-                    InputEvent::Motion { .. } | InputEvent::Scroll { .. } => {}
-                }
-                // The system refused it: tell the source, at most once a
-                // second, so the keyboard and mouse go back.
-                if !act(Effect::Input(event))
-                    && refused_at.is_none_or(|at: Instant| at.elapsed() > Duration::from_secs(1))
-                {
-                    refused_at = Some(Instant::now());
-                    if let Err(err) = link.send(&Message::Refused) {
-                        break Err(err);
+            Message::Input(_) | Message::Push { .. } => {
+                let motion = match message {
+                    Message::Input(event) => {
+                        match event {
+                            InputEvent::Key { code, pressed } => keys.set(code, pressed),
+                            InputEvent::Button { code, pressed } => buttons.set(code, pressed),
+                            InputEvent::Motion { .. } | InputEvent::Scroll { .. } => {}
+                        }
+                        // The system refused it: tell the source, at most
+                        // once a second, so the keyboard and mouse go back.
+                        if !act(Effect::Input(event))
+                            && refused_at
+                                .is_none_or(|at: Instant| at.elapsed() > Duration::from_secs(1))
+                        {
+                            refused_at = Some(Instant::now());
+                            if let Err(err) = link.send(&Message::Refused) {
+                                break Err(err);
+                            }
+                        }
+                        match event {
+                            InputEvent::Motion { dx, dy } => Some((dx, dy)),
+                            _ => None,
+                        }
                     }
-                }
-                if let InputEvent::Motion { dx, dy } = event
-                    && let Some(delta) = edge_check.feed((dx, dy))
+                    // A touchpad passed through moved the cursor already;
+                    // this is only how far, for the edge.
+                    Message::Push { dx, dy } => Some((dx, dy)),
+                    _ => None,
+                };
+                if let Some(motion) = motion
+                    && let Some(delta) = edge_check.feed(motion)
                 {
                     edge.push(delta);
                 }
@@ -358,7 +385,7 @@ pub fn serve(
                     // Never mid-drag: a button held would stay held over
                     // there, and the drag would end on the wrong PC
                     // (PRD 0005). Pushing on after letting go crosses.
-                    let free = buttons.is_empty();
+                    let free = buttons.is_empty() && pad_buttons.is_empty();
                     if let Some((x, y)) = off
                         && free
                         && left != off
@@ -369,7 +396,26 @@ pub fn serve(
                     left = if free { off } else { None };
                 }
             }
-            Message::ReleaseAll => release_all(&mut keys, &mut buttons, &mut act),
+            Message::ReleaseAll => release_all(&mut keys, &mut buttons, &mut pad_buttons, &mut act),
+            Message::Touchpad { pad, geometry } => {
+                let ok = act(Effect::TouchpadOpen { pad, geometry });
+                if let Err(err) = link.send(&Message::TouchpadReady { pad, ok }) {
+                    break Err(err);
+                }
+            }
+            Message::Touch(frame) => {
+                for event in frame.events() {
+                    if event.kind == touch::EV_KEY
+                        && matches!(
+                            event.code,
+                            touch::BTN_LEFT | touch::BTN_RIGHT | touch::BTN_MIDDLE
+                        )
+                    {
+                        pad_buttons.set(event.code, event.value != 0);
+                    }
+                }
+                act(Effect::Touch(frame));
+            }
             Message::Ping { id } => {
                 if let Err(err) = link.send(&Message::Pong { id }) {
                     break Err(err);
@@ -400,6 +446,11 @@ pub fn serve(
                 if !here && let Some(point) = left {
                     crate::handoff::show("depart", point);
                 }
+                // A stroke on the touchpad does not go on here.
+                if !here {
+                    pad_buttons.release_all(|_| {});
+                    act(Effect::TouchLift);
+                }
                 act(Effect::Controlled(here));
             }
             Message::Arrange { x, y } => {
@@ -410,15 +461,23 @@ pub fn serve(
             | Message::Leave { .. }
             | Message::Refused
             | Message::NotPaired { .. }
+            | Message::TouchpadReady { .. }
             | Message::Picked { .. } => {}
             Message::Hello { .. } => break Err(invalid("second Hello".into())),
         }
     };
-    release_all(&mut keys, &mut buttons, &mut act);
+    release_all(&mut keys, &mut buttons, &mut pad_buttons, &mut act);
     result
 }
 
-fn release_all(keys: &mut HeldSet, buttons: &mut HeldSet, act: &mut impl FnMut(Effect) -> bool) {
+fn release_all(
+    keys: &mut HeldSet,
+    buttons: &mut HeldSet,
+    pad_buttons: &mut HeldSet,
+    act: &mut impl FnMut(Effect) -> bool,
+) {
+    pad_buttons.release_all(|_| {});
+    act(Effect::TouchLift);
     keys.release_all(|code| {
         act(Effect::Input(InputEvent::Key {
             code,

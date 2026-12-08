@@ -17,6 +17,10 @@ const ABSINFO_BYTES: usize = 24;
 const fn eviocgabs(axis: u16) -> u64 {
     (0x8000_4540 + axis as u64) | ((ABSINFO_BYTES as u64) << 16)
 }
+/// `EVIOCGPROP`: the device's `INPUT_PROP_*` bits; one byte holds them all
+/// that matter here.
+const PROP_BYTES: usize = 4;
+const EVIOCGPROP: u64 = 0x8000_4509 | ((PROP_BYTES as u64) << 16);
 /// `EVIOCGBIT(ev_type)`: which codes of one event type the device has.
 const fn eviocgbit(ev_type: u16) -> u64 {
     (0x8000_4520 + ev_type as u64) | ((BITS_BYTES as u64) << 16)
@@ -133,10 +137,27 @@ impl Device {
 
     /// Device units per millimetre on an absolute axis; 0 when unknown.
     pub fn abs_resolution(&self, axis: u16) -> io::Result<i32> {
+        Ok(self.abs_info(axis)?[5])
+    }
+
+    /// An absolute axis' `struct input_absinfo`: value, minimum, maximum,
+    /// fuzz, flat, resolution.
+    pub fn abs_info(&self, axis: u16) -> io::Result<[i32; 6]> {
         let mut info = [0u8; ABSINFO_BYTES];
         self.ioctl_read(eviocgabs(axis), &mut info)?;
-        // Fields: value, minimum, maximum, fuzz, flat, resolution.
-        Ok(i32::from_ne_bytes([info[20], info[21], info[22], info[23]]))
+        let (fields, _) = info.as_chunks::<4>();
+        Ok(std::array::from_fn(|i| i32::from_ne_bytes(fields[i])))
+    }
+
+    /// Whether the device has the input property `prop` (`INPUT_PROP_*`,
+    /// e.g. 2 for `INPUT_PROP_BUTTONPAD`).
+    pub fn has_property(&self, prop: u16) -> io::Result<bool> {
+        let mut bits = [0u8; PROP_BYTES];
+        self.ioctl_read(EVIOCGPROP, &mut bits)?;
+        let prop = usize::from(prop);
+        Ok(bits
+            .get(prop / 8)
+            .is_some_and(|byte| byte & (1 << (prop % 8)) != 0))
     }
 
     pub fn name(&self) -> io::Result<String> {

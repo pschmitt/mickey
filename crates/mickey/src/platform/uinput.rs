@@ -3,6 +3,7 @@
 //! this works on any Linux desktop (PRD 0008).
 
 use super::linux::ioctl;
+use crate::input::touch::{self, Geometry};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::fd::AsRawFd;
@@ -12,11 +13,13 @@ const PATH: &str = "/dev/uinput";
 pub const DEVICE_NAME: &str = "Mickey virtual input";
 /// The name of its absolute pointer (`create_absolute`), skipped likewise.
 pub const POINTER_NAME: &str = "Mickey virtual pointer";
+/// The name of a touchpad passed through from another PC (`create_touchpad`).
+pub const TOUCHPAD_NAME: &str = "Mickey virtual touchpad";
 
 /// Whether a device is one of Mickey's own: capturing it would read back
 /// what Mickey itself emitted.
 pub fn is_mickeys(name: &str) -> bool {
-    name == DEVICE_NAME || name == POINTER_NAME
+    name == DEVICE_NAME || name == POINTER_NAME || name == TOUCHPAD_NAME
 }
 
 // ioctl numbers from <linux/uinput.h>, checked against the C headers.
@@ -24,6 +27,7 @@ const UI_SET_EVBIT: u64 = 0x4004_5564;
 const UI_SET_KEYBIT: u64 = 0x4004_5565;
 const UI_SET_RELBIT: u64 = 0x4004_5566;
 const UI_SET_ABSBIT: u64 = 0x4004_5567;
+const UI_SET_PROPBIT: u64 = 0x4004_556e;
 const UI_ABS_SETUP: u64 = 0x401c_5504;
 const UI_DEV_SETUP: u64 = 0x405c_5503;
 const UI_DEV_CREATE: u64 = 0x5501;
@@ -37,6 +41,8 @@ pub const ABS_X: u16 = 0;
 pub const ABS_Y: u16 = 1;
 const SYN_REPORT: u16 = 0;
 const BUS_VIRTUAL: u16 = 6;
+const INPUT_PROP_POINTER: u16 = 0;
+const INPUT_PROP_BUTTONPAD: u16 = 2;
 
 /// Every keyboard key (1-255) and the mouse buttons Mickey sends.
 const KEYS: std::ops::RangeInclusive<u16> = 1..=255;
@@ -101,16 +107,57 @@ impl VirtualDevice {
             device.set(UI_SET_KEYBIT, code)?;
         }
         for (axis, size) in [(ABS_X, width), (ABS_Y, height)] {
-            device.set(UI_SET_ABSBIT, axis)?;
-            let setup = abs_setup(axis, size.max(1) - 1);
-            // SAFETY: UI_ABS_SETUP reads `sizeof(struct uinput_abs_setup)`
-            // (28) bytes from the pointer; `setup` is exactly that long and
-            // lives for the whole call. The fd is open for as long as
-            // `device`.
-            check(unsafe { ioctl(device.fd(), UI_ABS_SETUP, setup.as_ptr()) })?;
+            device.set_abs(axis, 0, size.max(1) - 1, 0)?;
         }
         device.finish(POINTER_NAME)?;
         Ok(device)
+    }
+
+    /// Creates a touchpad like another PC's (`geometry`), for its raw events
+    /// passed through: this PC's libinput reads it like a real one, gestures
+    /// included. A clickpad has only the left button, as libinput expects.
+    pub fn create_touchpad(geometry: &Geometry) -> io::Result<VirtualDevice> {
+        let file = OpenOptions::new().write(true).open(PATH)?;
+        let device = VirtualDevice {
+            file,
+            batch: Vec::with_capacity(touch::MAX_TOUCH_EVENTS * 24),
+        };
+        for kind in [EV_SYN, EV_KEY, EV_ABS] {
+            device.set(UI_SET_EVBIT, kind)?;
+        }
+        for code in touch::KEYS {
+            let other_button = matches!(code, touch::BTN_RIGHT | touch::BTN_MIDDLE);
+            if !(geometry.buttonpad && other_button) {
+                device.set(UI_SET_KEYBIT, code)?;
+            }
+        }
+        device.set(UI_SET_PROPBIT, INPUT_PROP_POINTER)?;
+        if geometry.buttonpad {
+            device.set(UI_SET_PROPBIT, INPUT_PROP_BUTTONPAD)?;
+        }
+        for (axes, range) in [
+            ([touch::ABS_X, touch::ABS_MT_POSITION_X], geometry.x),
+            ([touch::ABS_Y, touch::ABS_MT_POSITION_Y], geometry.y),
+        ] {
+            for axis in axes {
+                device.set_abs(axis, range.min, range.max, range.resolution)?;
+            }
+        }
+        let last_slot = i32::from(geometry.slots.max(1)) - 1;
+        device.set_abs(touch::ABS_MT_SLOT, 0, last_slot, 0)?;
+        device.set_abs(touch::ABS_MT_TRACKING_ID, 0, 0xffff, 0)?;
+        device.finish(TOUCHPAD_NAME)?;
+        Ok(device)
+    }
+
+    /// Declares the absolute axis `axis` with its range and resolution.
+    fn set_abs(&self, axis: u16, minimum: i32, maximum: i32, resolution: i32) -> io::Result<()> {
+        self.set(UI_SET_ABSBIT, axis)?;
+        let setup = abs_setup(axis, minimum, maximum, resolution);
+        // SAFETY: UI_ABS_SETUP reads `sizeof(struct uinput_abs_setup)` (28)
+        // bytes from the pointer; `setup` is exactly that long and lives for
+        // the whole call. The fd is open for as long as `self`.
+        check(unsafe { ioctl(self.fd(), UI_ABS_SETUP, setup.as_ptr()) })
     }
 
     /// Names the device and asks the kernel to make it.
@@ -148,6 +195,12 @@ impl VirtualDevice {
     /// (#189). uinput takes any whole number of events per write.
     pub fn sync(&mut self) -> io::Result<()> {
         self.emit(EV_SYN, SYN_REPORT, 0);
+        self.flush()
+    }
+
+    /// Hands the queued events to the kernel as they are, with no
+    /// `SYN_REPORT` added: for raw events that carry their own.
+    pub fn flush(&mut self) -> io::Result<()> {
         let written = self.file.write_all(&self.batch);
         self.batch.clear();
         written
@@ -174,12 +227,14 @@ impl Drop for VirtualDevice {
     }
 }
 
-/// `struct uinput_abs_setup` for `axis`, from 0 to `maximum`.
-fn abs_setup(axis: u16, maximum: i32) -> [u8; ABS_SETUP_LEN] {
+/// `struct uinput_abs_setup` for `axis`, from `minimum` to `maximum`.
+fn abs_setup(axis: u16, minimum: i32, maximum: i32, resolution: i32) -> [u8; ABS_SETUP_LEN] {
     let mut setup = [0u8; ABS_SETUP_LEN];
     setup[0..2].copy_from_slice(&axis.to_ne_bytes());
-    // value 4..8 and minimum 8..12 stay 0; fuzz, flat and resolution too.
+    // value 4..8 stays 0; fuzz 16..20 and flat 20..24 too.
+    setup[8..12].copy_from_slice(&minimum.to_ne_bytes());
     setup[12..16].copy_from_slice(&maximum.to_ne_bytes());
+    setup[24..28].copy_from_slice(&resolution.to_ne_bytes());
     setup
 }
 
@@ -199,17 +254,21 @@ mod tests {
 
     #[test]
     fn an_abs_setup_is_laid_out_like_the_c_struct() {
-        let setup = abs_setup(ABS_Y, 799);
+        let setup = abs_setup(ABS_Y, 0, 799, 0);
         assert_eq!(&setup[0..2], &ABS_Y.to_ne_bytes(), "the axis code");
         assert_eq!(&setup[2..12], &[0; 10], "padding, value and minimum");
         assert_eq!(&setup[12..16], &799i32.to_ne_bytes(), "the maximum");
         assert_eq!(&setup[16..], &[0; 12], "fuzz, flat and resolution");
+        let setup = abs_setup(ABS_X, -3678, 3934, 46);
+        assert_eq!(&setup[8..12], &(-3678i32).to_ne_bytes(), "the minimum");
+        assert_eq!(&setup[24..28], &46i32.to_ne_bytes(), "the resolution");
     }
 
     #[test]
     fn mickeys_own_devices_are_recognised() {
         assert!(is_mickeys(DEVICE_NAME));
         assert!(is_mickeys(POINTER_NAME));
+        assert!(is_mickeys(TOUCHPAD_NAME));
         assert!(!is_mickeys("AT Translated Set 2 keyboard"));
     }
 

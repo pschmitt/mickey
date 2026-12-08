@@ -486,6 +486,15 @@ pub fn cursor() -> Option<(i32, i32)> {
     }
 }
 
+/// Whether `cursor` asks the desktop where the cursor really is, rather
+/// than following the motion Mickey sends: only then does motion made by
+/// something else (a touchpad passed through) still reach the edges.
+#[cfg(target_os = "linux")]
+pub fn cursor_is_real() -> bool {
+    use crate::desktop::Session;
+    matches!(here().0, Path::Session(Session::Hyprland | Session::X11))
+}
+
 #[cfg(target_os = "linux")]
 pub struct Emitter {
     device: crate::platform::uinput::VirtualDevice,

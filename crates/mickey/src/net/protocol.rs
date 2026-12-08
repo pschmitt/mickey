@@ -9,17 +9,22 @@
 //! decoding returns an error for anything unexpected and never panics.
 
 use crate::input::event::InputEvent;
+use crate::input::touch::{Axis, Geometry, MAX_TOUCH_EVENTS, TouchEvent, TouchFrame};
 use crate::monitors::Monitor;
 use std::fmt;
 
 /// 2: messages travel inside the secure link (PRD 0002).
 /// 3: `Monitors`, `Enter` and `Leave` (PRD 0005), `Focus` (PRD 0009); later
-/// `Arrange`, `Refused`, `Picked` and `NotPaired`, without a new number.
+/// `Arrange`, `Refused`, `Picked` and `NotPaired`, and the touchpad passed
+/// through (`Touchpad`, `TouchpadReady`, `Touch`, `Push`), without a new
+/// number.
 pub const VERSION: u8 = 3;
 
-/// Longest frame, a full `Monitors`: length, type and count bytes, then
-/// 16 bytes (four `i32`) per monitor.
-pub const MAX_FRAME: usize = 3 + 16 * MAX_MONITORS;
+/// Longest frame, a full `Touch`: length, type, pad and count bytes, then
+/// 7 bytes per event. A full `Monitors` (3 + 16 per monitor) is shorter.
+/// Sealed, it must stay within the link's 256-byte Noise message.
+pub const MAX_FRAME: usize = 4 + 7 * MAX_TOUCH_EVENTS;
+const _: () = assert!(3 + 16 * MAX_MONITORS <= MAX_FRAME);
 /// The most monitors one `Monitors` message carries.
 pub const MAX_MONITORS: usize = 8;
 
@@ -80,6 +85,26 @@ pub enum Message {
     NotPaired {
         why: NotPairedWhy,
     },
+    /// To the target: I have a touchpad like this, as `pad`; can you make a
+    /// virtual one, to get its raw events (`Touch`)?
+    Touchpad {
+        pad: u8,
+        geometry: Geometry,
+    },
+    /// To the source: the virtual touchpad for `pad` is made (`ok`), or
+    /// cannot be: keep sending what a mouse sends.
+    TouchpadReady {
+        pad: u8,
+        ok: bool,
+    },
+    /// To the target: raw events of a touchpad passed through.
+    Touch(TouchFrame),
+    /// To the target: the cursor motion the touchpad just made, for the edge
+    /// check only; the virtual touchpad already moves the cursor.
+    Push {
+        dx: i32,
+        dy: i32,
+    },
 }
 
 /// Why a PC did not pair.
@@ -109,6 +134,10 @@ const ARRANGE: u8 = 13;
 const REFUSED: u8 = 14;
 const PICKED: u8 = 15;
 const NOT_PAIRED: u8 = 16;
+const TOUCHPAD: u8 = 17;
+const TOUCHPAD_READY: u8 = 18;
+const TOUCH: u8 = 19;
+const PUSH: u8 = 20;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum DecodeError {
@@ -208,8 +237,31 @@ pub fn encode(message: &Message, frame: &mut [u8; MAX_FRAME]) -> usize {
             put(&x.to_be_bytes());
             put(&y.to_be_bytes());
         }
+        Message::Touchpad { pad, geometry } => {
+            put(&[TOUCHPAD, pad, geometry.slots, u8::from(geometry.buttonpad)]);
+            for axis in [geometry.x, geometry.y] {
+                for value in [axis.min, axis.max, axis.resolution] {
+                    put(&value.to_be_bytes());
+                }
+            }
+        }
+        Message::TouchpadReady { pad, ok } => put(&[TOUCHPAD_READY, pad, u8::from(ok)]),
+        Message::Touch(frame) => {
+            let events = frame.events();
+            put(&[TOUCH, frame.pad, events.len() as u8]);
+            for event in events {
+                put(&[event.kind]);
+                put(&event.code.to_be_bytes());
+                put(&event.value.to_be_bytes());
+            }
+        }
+        Message::Push { dx, dy } => {
+            put(&[PUSH]);
+            put(&dx.to_be_bytes());
+            put(&dy.to_be_bytes());
+        }
     }
-    // At most MAX_FRAME (131), so it always fits in the length byte.
+    // At most MAX_FRAME (228), so it always fits in the length byte.
     frame[0] = (len - 1) as u8;
     len
 }
@@ -292,6 +344,58 @@ pub fn decode(body: &[u8]) -> Result<Message, DecodeError> {
             let [] = exact(kind, payload)?;
             Message::Refused
         }
+        TOUCHPAD => {
+            let bytes: [u8; 27] = exact(kind, payload)?;
+            let at =
+                |i: usize| i32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+            let axis = |i: usize| Axis {
+                min: at(i),
+                max: at(i + 4),
+                resolution: at(i + 8),
+            };
+            Message::Touchpad {
+                pad: bytes[0],
+                geometry: Geometry {
+                    slots: bytes[1],
+                    buttonpad: boolean(bytes[2])?,
+                    x: axis(3),
+                    y: axis(15),
+                },
+            }
+        }
+        TOUCHPAD_READY => {
+            let [pad, ok] = exact(kind, payload)?;
+            Message::TouchpadReady {
+                pad,
+                ok: boolean(ok)?,
+            }
+        }
+        TOUCH => {
+            let wrong = DecodeError::WrongLength {
+                kind,
+                len: payload.len(),
+            };
+            let [pad, count, events @ ..] = payload else {
+                return Err(wrong);
+            };
+            let count = usize::from(*count);
+            if count > MAX_TOUCH_EVENTS || events.len() != 7 * count {
+                return Err(wrong);
+            }
+            let mut frame = TouchFrame::new(*pad);
+            for event in events.as_chunks::<7>().0 {
+                frame.push(TouchEvent {
+                    kind: event[0],
+                    code: u16::from_be_bytes([event[1], event[2]]),
+                    value: i32::from_be_bytes([event[3], event[4], event[5], event[6]]),
+                });
+            }
+            Message::Touch(frame)
+        }
+        PUSH => {
+            let (dx, dy) = two_i32(kind, payload)?;
+            Message::Push { dx, dy }
+        }
         FOCUS => {
             let [here] = exact(kind, payload)?;
             match here {
@@ -340,12 +444,15 @@ fn exact<const N: usize>(kind: u8, payload: &[u8]) -> Result<[u8; N], DecodeErro
 
 fn press(kind: u8, payload: &[u8]) -> Result<(u16, bool), DecodeError> {
     let [hi, lo, pressed] = exact(kind, payload)?;
-    let pressed = match pressed {
-        0 => false,
-        1 => true,
-        other => return Err(DecodeError::BadBool(other)),
-    };
-    Ok((u16::from_be_bytes([hi, lo]), pressed))
+    Ok((u16::from_be_bytes([hi, lo]), boolean(pressed)?))
+}
+
+fn boolean(byte: u8) -> Result<bool, DecodeError> {
+    match byte {
+        0 => Ok(false),
+        1 => Ok(true),
+        other => Err(DecodeError::BadBool(other)),
+    }
 }
 
 fn two_i32(kind: u8, payload: &[u8]) -> Result<(i32, i32), DecodeError> {
@@ -359,6 +466,7 @@ fn two_i32(kind: u8, payload: &[u8]) -> Result<(i32, i32), DecodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input::touch;
 
     fn round_trip(message: Message) {
         let mut frame = [0u8; MAX_FRAME];
@@ -421,6 +529,60 @@ mod tests {
             },
         ]));
         round_trip(monitors(&[]));
+        round_trip(Message::Touchpad {
+            pad: 1,
+            geometry: Geometry {
+                x: Axis {
+                    min: -3678,
+                    max: 3934,
+                    resolution: 46,
+                },
+                y: Axis {
+                    min: -2478,
+                    max: 2587,
+                    resolution: 45,
+                },
+                slots: 16,
+                buttonpad: true,
+            },
+        });
+        round_trip(Message::TouchpadReady { pad: 3, ok: false });
+        round_trip(Message::Push { dx: -5, dy: 7 });
+        round_trip(Message::Touch(TouchFrame::new(0)));
+        let mut full = TouchFrame::new(2);
+        for n in 0..MAX_TOUCH_EVENTS {
+            full.push(TouchEvent {
+                kind: touch::EV_ABS,
+                code: touch::ABS_MT_POSITION_X,
+                value: i32::MIN + n as i32,
+            });
+        }
+        round_trip(Message::Touch(full));
+    }
+
+    #[test]
+    fn a_full_touch_frame_fits_the_frame_limit() {
+        let mut full = TouchFrame::new(0);
+        for _ in 0..MAX_TOUCH_EVENTS {
+            full.push(TouchEvent::syn());
+        }
+        let mut frame = [0u8; MAX_FRAME];
+        assert_eq!(encode(&Message::Touch(full), &mut frame), MAX_FRAME);
+    }
+
+    #[test]
+    fn a_touch_count_that_disagrees_with_the_length_is_refused() {
+        assert!(decode(&[TOUCH]).is_err());
+        assert!(decode(&[TOUCH, 0]).is_err());
+        assert!(decode(&[TOUCH, 0, 1]).is_err());
+        assert!(decode(&[TOUCH, 0, 1, 3, 0, 0x35, 0, 0, 0]).is_err());
+        let mut too_many = vec![TOUCH, 0, 33];
+        too_many.extend([0; 7 * 33]);
+        assert!(decode(&too_many).is_err());
+        assert_eq!(
+            decode(&[TOUCHPAD_READY, 0, 2]),
+            Err(DecodeError::BadBool(2))
+        );
     }
 
     #[test]

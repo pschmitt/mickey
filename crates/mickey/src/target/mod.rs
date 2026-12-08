@@ -273,7 +273,9 @@ pub(super) fn serve_source(
         eprintln!("mickey: {err}; the source will not see this PC's monitors");
         Vec::new()
     });
-    let output = |effect| {
+    // This source's touchpads passed through; they go with the connection.
+    let mut pads = crate::input::touch::VirtualPads::new();
+    let mut output = |effect| {
         let mut emitter = emitter.lock_anyway();
         match effect {
             transport::Effect::Input(event) => {
@@ -302,6 +304,20 @@ pub(super) fn serve_source(
                 let _ = target_news.send(source::TargetNews::Arranged { from, position });
                 Ok(())
             }
+            transport::Effect::TouchpadOpen { pad, geometry } => match pads.open(pad, geometry) {
+                Ok(()) => {
+                    println!("mickey: {peer}'s touchpad {pad} is passed through, gestures and all");
+                    Ok(())
+                }
+                Err(err) => {
+                    println!(
+                        "mickey: {peer}'s touchpad {pad} sends what a mouse sends here: {err}"
+                    );
+                    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, err))
+                }
+            },
+            transport::Effect::Touch(frame) => pads.emit(&frame),
+            transport::Effect::TouchLift => pads.lift(),
         }
     };
     // Newer monitors than the last sent, for `serve` to pass on.
@@ -320,6 +336,8 @@ pub(super) fn serve_source(
         moved,
         |effect| match output(effect) {
             Ok(()) => true,
+            // Said already, and not an injection failure.
+            Err(err) if err.kind() == std::io::ErrorKind::Unsupported => false,
             Err(err) => {
                 if !reported {
                     eprintln!("mickey: input injection failed: {err} (not reported again)");

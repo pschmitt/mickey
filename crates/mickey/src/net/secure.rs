@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 /// Noise adds a 16-byte authentication tag to every encrypted message.
 const TAG_LEN: usize = 16;
 /// The largest Noise message we accept. Handshake messages are under 100
-/// bytes and transport messages at most `MAX_FRAME` plus the tag (145), so
+/// bytes and transport messages at most `MAX_FRAME` plus the tag (244), so
 /// anything bigger is hostile.
 const MAX_NOISE_MESSAGE: usize = 256;
 /// The largest bulk payload: a big screenshot fits, and a hostile peer

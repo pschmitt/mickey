@@ -11,6 +11,7 @@ use crate::input::Input;
 use crate::input::event::InputEvent;
 use crate::input::hotkey::Hotkey;
 use crate::input::record::{Heard, Recording};
+use crate::input::touch::{self, Geometry, Mirror, PadEvent, TouchFrame};
 use crate::monitors;
 use crate::net::discovery;
 use crate::net::group;
@@ -59,9 +60,51 @@ const RETRY_EVERY: Duration = Duration::from_secs(5);
 /// gone: frozen or unplugged, it must not keep the keyboard and mouse.
 const SILENT_LIMIT: Duration = Duration::from_secs(4);
 
+/// A touchpad that can be passed through is here as `pad`: every peer is
+/// asked whether it takes it whole, and answers with `TouchpadReady`.
+fn attach_pad(
+    pads: &mut [Option<(Geometry, Mirror)>],
+    peers: &mut [Peer],
+    pad: u8,
+    geometry: Geometry,
+) {
+    let Some(slot) = pads.get_mut(usize::from(pad)) else {
+        return;
+    };
+    *slot = Some((geometry, Mirror::new()));
+    for peer in peers.iter_mut() {
+        peer.pad_ready[usize::from(pad)] = false;
+        if let Some(link) = &mut peer.link {
+            let _ = link.send(&Message::Touchpad { pad, geometry });
+        }
+    }
+}
+
+/// Sends a pad's raw events to the focused peer that takes it whole. The
+/// first frame after the focus came is the fingers down instead (the
+/// mirror has this frame already), so a stroke goes on over there.
+fn send_pad_frame(peer: &mut Peer, pads: &[Option<(Geometry, Mirror)>], frame: TouchFrame) {
+    let pad = usize::from(frame.pad);
+    let Some(link) = &mut peer.link else {
+        return;
+    };
+    if peer.pad_synced[pad] {
+        let _ = link.send(&Message::Touch(frame));
+        return;
+    }
+    peer.pad_synced[pad] = true;
+    if let Some((_, mirror)) = &pads[pad] {
+        for frame in touch::frames(frame.pad, &mirror.snapshot()) {
+            let _ = link.send(&Message::Touch(frame));
+        }
+    }
+}
+
 /// What wakes the main loop.
 enum Wake {
     Input(InputEvent),
+    /// From a touchpad that can be passed through whole (`input/touch.rs`).
+    Pad(PadEvent),
     /// The switcher window closed: the picked peer, `None` for this PC or
     /// Esc, or why the window could not run.
     Pick(Result<Option<usize>, String>),
@@ -89,6 +132,12 @@ enum Wake {
 impl From<InputEvent> for Wake {
     fn from(event: InputEvent) -> Wake {
         Wake::Input(event)
+    }
+}
+
+impl From<PadEvent> for Wake {
+    fn from(event: PadEvent) -> Wake {
+        Wake::Pad(event)
     }
 }
 
@@ -381,6 +430,9 @@ pub fn run(
     }
     let mut double_tap_window = hotkeys.double_tap_window();
     let mut focus_machine = FocusMachine::with_hotkeys(hotkeys);
+    // This PC's touchpads that can be passed through, with the fingers down
+    // on each, so a peer that starts getting a pad mid-stroke can be told.
+    let mut pads: [Option<(Geometry, Mirror)>; touch::MAX_PADS as usize] = Default::default();
     // Dropping a `Grab` gives its device back, on every way out of here,
     // including `?` and panics.
     let mut grabbed = None;
@@ -465,7 +517,20 @@ pub fn run(
             }
             peers[index].key = Some(*link.peer_key());
             peers[index].new_key = false;
+            peers[index].pad_ready = Default::default();
+            peers[index].pad_synced = Default::default();
             peers[index].link = Some(link);
+            // It may take this PC's touchpads whole; it answers per pad.
+            if let Some(link) = &mut peers[index].link {
+                for (pad, entry) in pads.iter().enumerate() {
+                    if let Some((geometry, _)) = entry {
+                        let _ = link.send(&Message::Touchpad {
+                            pad: pad as u8,
+                            geometry: *geometry,
+                        });
+                    }
+                }
+            }
             peers[index].heard = Instant::now();
             println!(
                 "{}",
@@ -496,6 +561,18 @@ pub fn run(
         for (index, news) in pongs.try_iter() {
             peers[index].heard = Instant::now();
             match news {
+                News::TouchpadReady(pad, ok) => {
+                    let pad = usize::from(pad);
+                    if pad < touch::MAX_PADS as usize {
+                        peers[index].pad_ready[pad] = ok;
+                        peers[index].pad_synced[pad] = false;
+                        println!(
+                            "mickey: {} {} this PC's touchpad {pad} whole",
+                            peers[index].name,
+                            if ok { "takes" } else { "cannot take" }
+                        );
+                    }
+                }
                 News::Picked(card) => {
                     picked = true;
                     if focus_machine.focus() == Focus::Remote(index) {
@@ -572,6 +649,11 @@ pub fn run(
                 if let Some(link) = index.and_then(|index| peers[index].link.as_mut()) {
                     let _ = link.send(&Message::Focus { here: now_here });
                 }
+            }
+            // The one left lifts the fingers it had; coming back, the
+            // fingers down then are replayed to it first.
+            if let Some(was) = was {
+                peers[was].pad_synced = Default::default();
             }
         }
         // Asked for: the clipboard of the PC the keyboard just left comes
@@ -709,6 +791,16 @@ pub fn run(
         // owner is looking).
         let mut open_on = None;
         let left = focus_machine.focus();
+        // Per touchpad: the focused peer, when it takes that pad whole.
+        let whole_to: [Option<usize>; touch::MAX_PADS as usize] =
+            std::array::from_fn(|pad| match focus_machine.focus() {
+                Focus::Remote(index) if peers[index].pad_ready[pad] => Some(index),
+                _ => None,
+            });
+        // What a touchpad passed whole sends, once `act` lets go of the peers.
+        let mut pad_frame = None;
+        let mut pad_push = None;
+        let mut pad_attached = None;
         let mut act = |action| match action {
             Action::OpenSwitcher => open = true,
             Action::BringClipboard => bring = true,
@@ -790,6 +882,41 @@ pub fn run(
                 ));
             }
             Ok(Wake::Input(event)) => {
+                focus_machine.handle(event, &online, &mut act);
+                if let InputEvent::Motion { dx, dy } = event
+                    && focus_machine.focus() == Focus::Local
+                {
+                    pushed = edge_check.feed((dx, dy));
+                }
+            }
+            Ok(Wake::Pad(PadEvent::Attached { pad, geometry })) => {
+                pad_attached = Some((pad, geometry));
+            }
+            Ok(Wake::Pad(PadEvent::Frame(frame))) => {
+                if let Some((_, mirror)) = pads
+                    .get_mut(usize::from(frame.pad))
+                    .and_then(Option::as_mut)
+                {
+                    for event in frame.events() {
+                        mirror.feed(event);
+                    }
+                }
+                pad_frame = whole_to
+                    .get(usize::from(frame.pad))
+                    .copied()
+                    .flatten()
+                    .map(|index| (index, frame));
+            }
+            // A pad passed whole: its taps, scroll and buttons are in its
+            // raw events already; its motion only tells the edge.
+            Ok(Wake::Pad(PadEvent::Translated { pad, event }))
+                if whole_to.get(usize::from(pad)).copied().flatten().is_some() =>
+            {
+                if let InputEvent::Motion { dx, dy } = event {
+                    pad_push = whole_to[usize::from(pad)].map(|index| (index, dx, dy));
+                }
+            }
+            Ok(Wake::Pad(PadEvent::Translated { event, .. })) => {
                 focus_machine.handle(event, &online, &mut act);
                 if let InputEvent::Motion { dx, dy } = event
                     && focus_machine.focus() == Focus::Local
@@ -934,6 +1061,17 @@ pub fn run(
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if let Some((pad, geometry)) = pad_attached {
+            attach_pad(&mut pads, &mut peers, pad, geometry);
+        }
+        if let Some((index, frame)) = pad_frame {
+            send_pad_frame(&mut peers[index], &pads, frame);
+        }
+        if let Some((index, dx, dy)) = pad_push
+            && let Some(link) = &mut peers[index].link
+        {
+            let _ = link.send(&Message::Push { dx, dy });
         }
         // At once, not after a restart: every PC no longer trusted (the one
         // forgotten, and those it introduced) is dropped and listed as never

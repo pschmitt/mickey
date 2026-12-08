@@ -116,9 +116,32 @@ PC whose keyboard is in use), T the target side.
 | 13 | `Arrange` | S → T | `x: i32`, `y: i32` | On your desktop I sit at this point; sent after the owner places PCs |
 | 14 | `Refused` | T → S | none | My system refused the input (Windows, an elevated window in front); take the focus back. At most once a second |
 | 15 | `Picked` | T → S | `card: u8` | The card picked in the switcher shown on me: 0 is you, `i + 1` your peer `i`, 255 none |
+| 16 | `NotPaired` | T → S | `why: u8` (0 closed, 1 busy, 2 declined) | I did not pair with you, and why; sent once before closing |
+| 17 | `Touchpad` | S → T | `pad, slots, buttonpad: u8`, then `min, max, resolution: i32` for X and for Y | I have this multitouch touchpad as `pad` (0 to 3): make a virtual one like it to get its raw events |
+| 18 | `TouchpadReady` | T → S | `pad: u8`, `ok: u8` | The virtual touchpad for `pad` is made, or not (not Linux, or a desktop that does not report the real cursor): keep sending what a mouse sends |
+| 19 | `Touch` | S → T | `pad, count: u8`, then `count` (at most 32) times `kind: u8`, `code: u16`, `value: i32` | Raw evdev events of a touchpad passed through, `SYN_REPORT` included; the target keeps only touchpad events, in range |
+| 20 | `Push` | S → T | `dx: i32`, `dy: i32` | The motion a touchpad passed through made, for the target's edge check only: its virtual touchpad moved the cursor already |
 
 Decoding never panics: an unknown type, a payload of the wrong length or a
 boolean that is not 0 or 1 is a `DecodeError`, which closes the link.
+
+### A touchpad passed through whole
+
+A touchpad normally reaches the target as what a mouse sends: the source
+reads the fingers itself (`input/touchpad.rs`) into motion, two-finger
+scroll and taps. Gestures (three- and four-finger swipes, pinches) are lost
+that way. So for each multitouch touchpad the source sends `Touchpad`, on
+every new link and when the pad appears. A Linux target whose desktop
+reports the real cursor (Hyprland, X11) makes a uinput touchpad like it and
+answers `TouchpadReady { ok: 1 }`; then, while it has the focus, it gets the
+pad's raw events (`Touch`) instead, and its own libinput does the rest with
+its own settings. The source still reads motion from the fingers, sent as
+`Push`, so the target notices the cursor pushing off its edge.
+
+The first `Touch` after the focus arrives replays the fingers already down
+(`touch::Mirror`), so a stroke that crosses an edge goes on. `Focus { here:
+0 }`, `ReleaseAll` and the end of the connection lift every finger on the
+virtual touchpads.
 
 ### Hello and the version
 

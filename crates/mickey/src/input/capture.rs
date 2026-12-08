@@ -156,7 +156,7 @@ fn classify(path: &Path) -> io::Result<Option<Found>> {
                 units => units,
             };
         }
-        geometry = geometry_of(&device)?;
+        geometry = geometry_of(&device, &device.name()?)?;
     }
     Ok(Some(Found {
         path: path.to_path_buf(),
@@ -174,7 +174,7 @@ fn classify(path: &Path) -> io::Result<Option<Found>> {
 /// The shape of a multitouch touchpad, or `None` for one without slots
 /// (an old single-touch pad), which another PC's libinput could not read
 /// as the same pad.
-fn geometry_of(device: &Device) -> io::Result<Option<Geometry>> {
+fn geometry_of(device: &Device, name: &str) -> io::Result<Option<Geometry>> {
     for code in [ABS_MT_SLOT, ABS_MT_POSITION_X, ABS_MT_TRACKING_ID] {
         if !device.supports(EV_ABS, code)? {
             return Ok(None);
@@ -196,6 +196,16 @@ fn geometry_of(device: &Device) -> io::Result<Option<Geometry>> {
             .unwrap_or(touch::MAX_SLOTS)
             .min(touch::MAX_SLOTS),
         buttonpad: device.has_property(INPUT_PROP_BUTTONPAD)?,
+        id: {
+            let [bus, vendor, product, version] = device.input_id()?;
+            touch::InputId {
+                bus,
+                vendor,
+                product,
+                version,
+            }
+        },
+        name: touch::PadName::new(name),
     };
     Ok(geometry.is_sane().then_some(geometry))
 }

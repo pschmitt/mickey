@@ -13,13 +13,15 @@ const PATH: &str = "/dev/uinput";
 pub const DEVICE_NAME: &str = "Mickey virtual input";
 /// The name of its absolute pointer (`create_absolute`), skipped likewise.
 pub const POINTER_NAME: &str = "Mickey virtual pointer";
-/// The name of a touchpad passed through from another PC (`create_touchpad`).
+/// The name of a touchpad passed through from another PC (`create_touchpad`),
+/// when the real pad's name is unknown; else it starts `touch::NAME_PREFIX`.
 pub const TOUCHPAD_NAME: &str = "Mickey virtual touchpad";
 
 /// Whether a device is one of Mickey's own: capturing it would read back
-/// what Mickey itself emitted.
+/// what Mickey itself emitted. A virtual touchpad may carry a real pad's
+/// ids, so only the name tells.
 pub fn is_mickeys(name: &str) -> bool {
-    name == DEVICE_NAME || name == POINTER_NAME || name == TOUCHPAD_NAME
+    name == DEVICE_NAME || name == POINTER_NAME || name.starts_with(TOUCHPAD_NAME)
 }
 
 // ioctl numbers from <linux/uinput.h>, checked against the C headers.
@@ -146,7 +148,20 @@ impl VirtualDevice {
         let last_slot = i32::from(geometry.slots.max(1)) - 1;
         device.set_abs(touch::ABS_MT_SLOT, 0, last_slot, 0)?;
         device.set_abs(touch::ABS_MT_TRACKING_ID, 0, 0xffff, 0)?;
-        device.finish(TOUCHPAD_NAME)?;
+        let name = match geometry.name.as_str() {
+            "" => TOUCHPAD_NAME.to_string(),
+            real => format!("{}{real}", touch::NAME_PREFIX),
+        };
+        // The real pad's ids, when known, so libinput treats it like that
+        // pad; else a plain virtual device.
+        let id = match geometry.id {
+            touch::InputId { bus: 0, .. } => touch::InputId {
+                bus: BUS_VIRTUAL,
+                ..touch::InputId::default()
+            },
+            real => real,
+        };
+        device.finish_as(id, &name)?;
         Ok(device)
     }
 
@@ -162,9 +177,24 @@ impl VirtualDevice {
 
     /// Names the device and asks the kernel to make it.
     fn finish(&self, name: &str) -> io::Result<()> {
+        let id = touch::InputId {
+            bus: BUS_VIRTUAL,
+            ..touch::InputId::default()
+        };
+        self.finish_as(id, name)
+    }
+
+    /// The same, with these ids (`struct input_id`: bus, vendor, product,
+    /// version) instead of a plain virtual device's.
+    fn finish_as(&self, id: touch::InputId, name: &str) -> io::Result<()> {
         let device = self;
         let mut setup = [0u8; SETUP_LEN];
-        setup[0..2].copy_from_slice(&BUS_VIRTUAL.to_ne_bytes());
+        for (at, value) in [id.bus, id.vendor, id.product, id.version]
+            .into_iter()
+            .enumerate()
+        {
+            setup[2 * at..2 * at + 2].copy_from_slice(&value.to_ne_bytes());
+        }
         let name = name.as_bytes();
         // Leave room for the terminating zero.
         let len = name.len().min(NAME_LEN - 1);
@@ -269,6 +299,9 @@ mod tests {
         assert!(is_mickeys(DEVICE_NAME));
         assert!(is_mickeys(POINTER_NAME));
         assert!(is_mickeys(TOUCHPAD_NAME));
+        assert!(is_mickeys(
+            "Mickey virtual touchpad for Apple Inc. Magic Trackpad USB-C"
+        ));
         assert!(!is_mickeys("AT Translated Set 2 keyboard"));
     }
 

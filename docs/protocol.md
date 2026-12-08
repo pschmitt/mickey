@@ -117,7 +117,7 @@ PC whose keyboard is in use), T the target side.
 | 14 | `Refused` | T → S | none | My system refused the input (Windows, an elevated window in front); take the focus back. At most once a second |
 | 15 | `Picked` | T → S | `card: u8` | The card picked in the switcher shown on me: 0 is you, `i + 1` your peer `i`, 255 none |
 | 16 | `NotPaired` | T → S | `why: u8` (0 closed, 1 busy, 2 declined) | I did not pair with you, and why; sent once before closing |
-| 17 | `Touchpad` | S → T | `pad, slots, buttonpad: u8`, then `min, max, resolution: i32` for X and for Y | I have this multitouch touchpad as `pad` (0 to 3): make a virtual one like it to get its raw events |
+| 17 | `Touchpad` | S → T | `pad, slots, buttonpad: u8`, then `min, max, resolution: i32` for X and for Y, then `bus, vendor, product, version: u16` and the pad's name (`len: u8`, at most 51 UTF-8 bytes) | I have this multitouch touchpad as `pad` (0 to 3): make a virtual one like it to get its raw events. The ids and the name may be missing (27-byte form) |
 | 18 | `TouchpadReady` | T → S | `pad: u8`, `ok: u8` | The virtual touchpad for `pad` is made, or not (not Linux, or a desktop that does not report the real cursor): keep sending what a mouse sends |
 | 19 | `Touch` | S → T | `pad, count: u8`, then `count` (at most 32) times `kind: u8`, `code: u16`, `value: i32` | Raw evdev events of a touchpad passed through, `SYN_REPORT` included; the target keeps only touchpad events, in range |
 | 20 | `Push` | S → T | `dx: i32`, `dy: i32` | The motion a touchpad passed through made, for the target's edge check only: its virtual touchpad moved the cursor already |
@@ -143,6 +143,13 @@ The first `Touch` after the focus arrives replays the fingers already down
 (`touch::Mirror`), so a stroke that crosses an edge goes on. `Focus { here:
 0 }`, `ReleaseAll` and the end of the connection lift every finger on the
 virtual touchpads.
+
+The virtual touchpad is named `Mickey virtual touchpad for <the pad's
+name>` and takes the real pad's bus, vendor and product ids, so the target's
+libinput applies that pad's quirks and defaults (an Apple trackpad clicks
+with fingers rather than button areas) and its desktop can configure it on
+its own (Hyprland: `device { name = mickey-virtual-touchpad-for-… }`).
+Mickey's capture skips it by its name.
 
 A pad that goes (unplugged, a Bluetooth pad asleep) sends `TouchpadGone` to
 the peers that took it, which let go of what it held and remove its virtual

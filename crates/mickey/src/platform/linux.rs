@@ -17,6 +17,8 @@ const ABSINFO_BYTES: usize = 24;
 const fn eviocgabs(axis: u16) -> u64 {
     (0x8000_4540 + axis as u64) | ((ABSINFO_BYTES as u64) << 16)
 }
+/// `EVIOCGID`: the device's `struct input_id`, four `u16`s.
+const EVIOCGID: u64 = 0x8008_4502;
 /// `EVIOCGPROP`: the device's `INPUT_PROP_*` bits; one byte holds them all
 /// that matter here.
 const PROP_BYTES: usize = 4;
@@ -147,6 +149,14 @@ impl Device {
         self.ioctl_read(eviocgabs(axis), &mut info)?;
         let (fields, _) = info.as_chunks::<4>();
         Ok(std::array::from_fn(|i| i32::from_ne_bytes(fields[i])))
+    }
+
+    /// The device's bus type, vendor, product and version.
+    pub fn input_id(&self) -> io::Result<[u16; 4]> {
+        let mut id = [0u8; 8];
+        self.ioctl_read(EVIOCGID, &mut id)?;
+        let (fields, _) = id.as_chunks::<2>();
+        Ok(std::array::from_fn(|i| u16::from_ne_bytes(fields[i])))
     }
 
     /// Whether the device has the input property `prop` (`INPUT_PROP_*`,

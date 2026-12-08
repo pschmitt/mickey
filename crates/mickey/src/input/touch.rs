@@ -67,6 +67,74 @@ pub struct Axis {
     pub resolution: i32,
 }
 
+/// A device's `struct input_id`: bus type, vendor, product, version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct InputId {
+    pub bus: u16,
+    pub vendor: u16,
+    pub product: u16,
+    pub version: u16,
+}
+
+/// The start of every virtual touchpad's name; the real pad's name follows,
+/// so the other PC's desktop can tell them apart (Hyprland: `device`
+/// blocks named `mickey-virtual-touchpad-for-…`).
+pub const NAME_PREFIX: &str = "Mickey virtual touchpad for ";
+/// The longest real pad name kept: uinput names are 80 bytes with their
+/// terminating zero, and the prefix takes the rest.
+pub const PAD_NAME_LEN: usize = 79 - NAME_PREFIX.len();
+
+/// A touchpad's name, cut to `PAD_NAME_LEN` bytes. A fixed array keeps
+/// `Geometry`, and so `Message`, `Copy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PadName {
+    len: u8,
+    bytes: [u8; PAD_NAME_LEN],
+}
+
+impl Default for PadName {
+    fn default() -> PadName {
+        PadName {
+            len: 0,
+            bytes: [0; PAD_NAME_LEN],
+        }
+    }
+}
+
+impl PadName {
+    /// `name` without control characters, cut at a character boundary so
+    /// it fits.
+    pub fn new(name: &str) -> PadName {
+        let mut out = PadName::default();
+        for c in name.chars().filter(|c| !c.is_control()) {
+            let mut buf = [0; 4];
+            let encoded = c.encode_utf8(&mut buf).as_bytes();
+            let at = usize::from(out.len);
+            if at + encoded.len() > PAD_NAME_LEN {
+                break;
+            }
+            out.bytes[at..at + encoded.len()].copy_from_slice(encoded);
+            out.len += encoded.len() as u8;
+        }
+        out
+    }
+
+    /// From the network: `None` when too long; anything else is read as
+    /// text and cleaned like a local name.
+    pub fn from_wire(bytes: &[u8]) -> Option<PadName> {
+        (bytes.len() <= PAD_NAME_LEN).then(|| PadName::new(&String::from_utf8_lossy(bytes)))
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len).min(PAD_NAME_LEN)]
+    }
+
+    pub fn as_str(&self) -> &str {
+        // `new` only ever stores whole characters.
+        std::str::from_utf8(self.as_bytes()).unwrap_or_default()
+    }
+}
+
 /// What the other PC needs to make a touchpad like this one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Geometry {
@@ -76,6 +144,12 @@ pub struct Geometry {
     pub slots: u8,
     /// A clickpad: the whole surface is the button (`INPUT_PROP_BUTTONPAD`).
     pub buttonpad: bool,
+    /// The real pad's ids. The virtual pad takes them, so the other PC's
+    /// libinput applies that pad's quirks and defaults (an Apple trackpad
+    /// clicks with fingers, not button areas). All zero: unknown.
+    pub id: InputId,
+    /// The real pad's name, for the virtual pad's.
+    pub name: PadName,
 }
 
 impl Geometry {
@@ -523,7 +597,25 @@ mod tests {
             },
             slots: 16,
             buttonpad: true,
+            ..Geometry::default()
         }
+    }
+
+    #[test]
+    fn a_pad_name_is_cut_at_a_character_and_cleaned() {
+        let name = PadName::new("Apple Inc. Magic Trackpad USB-C");
+        assert_eq!(name.as_str(), "Apple Inc. Magic Trackpad USB-C");
+        assert_eq!(PadName::new("a\nb\0c").as_str(), "abc");
+        let long = "é".repeat(PAD_NAME_LEN);
+        let cut = PadName::new(&long);
+        assert!(cut.as_bytes().len() <= PAD_NAME_LEN);
+        assert_eq!(cut.as_str().chars().count(), PAD_NAME_LEN / 2);
+        assert!(PadName::from_wire(&[b'x'; PAD_NAME_LEN + 1]).is_none());
+        assert_eq!(
+            PadName::from_wire(&[0xff, b'o', b'k']).unwrap().as_str(),
+            "\u{fffd}ok"
+        );
+        assert!(NAME_PREFIX.len() + PAD_NAME_LEN < 80);
     }
 
     #[test]

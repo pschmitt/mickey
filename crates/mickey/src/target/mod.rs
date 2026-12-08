@@ -306,7 +306,10 @@ pub(super) fn serve_source(
             }
             transport::Effect::TouchpadOpen { pad, geometry } => match pads.open(pad, geometry) {
                 Ok(()) => {
-                    println!("mickey: {peer}'s touchpad {pad} is passed through, gestures and all");
+                    println!(
+                        "mickey: {peer}'s touchpad {pad} ({}) is passed through, gestures and all",
+                        geometry.name.as_str()
+                    );
                     Ok(())
                 }
                 Err(err) => {

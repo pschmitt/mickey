@@ -9,7 +9,9 @@
 //! decoding returns an error for anything unexpected and never panics.
 
 use crate::input::event::InputEvent;
-use crate::input::touch::{Axis, Geometry, MAX_TOUCH_EVENTS, TouchEvent, TouchFrame};
+use crate::input::touch::{
+    Axis, Geometry, InputId, MAX_TOUCH_EVENTS, PadName, TouchEvent, TouchFrame,
+};
 use crate::monitors::Monitor;
 use std::fmt;
 
@@ -251,6 +253,13 @@ pub fn encode(message: &Message, frame: &mut [u8; MAX_FRAME]) -> usize {
                     put(&value.to_be_bytes());
                 }
             }
+            let id = geometry.id;
+            for value in [id.bus, id.vendor, id.product, id.version] {
+                put(&value.to_be_bytes());
+            }
+            let name = geometry.name.as_bytes();
+            put(&[name.len() as u8]);
+            put(name);
         }
         Message::TouchpadReady { pad, ok } => put(&[TOUCHPAD_READY, pad, u8::from(ok)]),
         Message::TouchpadGone { pad } => put(&[TOUCHPAD_GONE, pad]),
@@ -353,7 +362,28 @@ pub fn decode(body: &[u8]) -> Result<Message, DecodeError> {
             Message::Refused
         }
         TOUCHPAD => {
-            let bytes: [u8; 27] = exact(kind, payload)?;
+            // 27 bytes of shape; then, from a newer source, 8 of ids and
+            // the name after its length byte.
+            let wrong = || DecodeError::WrongLength {
+                kind,
+                len: payload.len(),
+            };
+            let (bytes, rest) = payload.split_first_chunk::<27>().ok_or_else(wrong)?;
+            let (id, name) = match rest {
+                [] => (InputId::default(), PadName::default()),
+                [b0, b1, b2, b3, b4, b5, b6, b7, len, name @ ..]
+                    if name.len() == usize::from(*len) =>
+                {
+                    let id = InputId {
+                        bus: u16::from_be_bytes([*b0, *b1]),
+                        vendor: u16::from_be_bytes([*b2, *b3]),
+                        product: u16::from_be_bytes([*b4, *b5]),
+                        version: u16::from_be_bytes([*b6, *b7]),
+                    };
+                    (id, PadName::from_wire(name).ok_or_else(wrong)?)
+                }
+                _ => return Err(wrong()),
+            };
             let at =
                 |i: usize| i32::from_be_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
             let axis = |i: usize| Axis {
@@ -368,6 +398,8 @@ pub fn decode(body: &[u8]) -> Result<Message, DecodeError> {
                     buttonpad: boolean(bytes[2])?,
                     x: axis(3),
                     y: axis(15),
+                    id,
+                    name,
                 },
             }
         }
@@ -556,6 +588,30 @@ mod tests {
                 },
                 slots: 16,
                 buttonpad: true,
+                id: InputId {
+                    bus: 3,
+                    vendor: 0x05ac,
+                    product: 0x0324,
+                    version: 0x110,
+                },
+                name: PadName::new("Apple Inc. Magic Trackpad USB-C"),
+            },
+        });
+        round_trip(Message::Touchpad {
+            pad: 0,
+            geometry: Geometry {
+                x: Axis {
+                    min: 0,
+                    max: 1000,
+                    resolution: 0,
+                },
+                y: Axis {
+                    min: 0,
+                    max: 600,
+                    resolution: 0,
+                },
+                slots: 2,
+                ..Geometry::default()
             },
         });
         round_trip(Message::TouchpadReady { pad: 3, ok: false });
@@ -596,6 +652,24 @@ mod tests {
             decode(&[TOUCHPAD_READY, 0, 2]),
             Err(DecodeError::BadBool(2))
         );
+    }
+
+    #[test]
+    fn a_touchpad_without_ids_and_name_is_still_read() {
+        let mut body = vec![TOUCHPAD, 1, 5, 1];
+        for value in [0i32, 100, 10, 0, 50, 10] {
+            body.extend(value.to_be_bytes());
+        }
+        let Ok(Message::Touchpad { pad, geometry }) = decode(&body) else {
+            panic!("the older 27-byte form is read");
+        };
+        assert_eq!((pad, geometry.slots, geometry.x.max), (1, 5, 100));
+        assert_eq!(geometry.id, InputId::default());
+        assert_eq!(geometry.name.as_str(), "");
+        // A name length that disagrees with what follows is refused.
+        body.extend([0; 8]);
+        body.extend([3, b'a', b'b']);
+        assert!(decode(&body).is_err());
     }
 
     #[test]
